@@ -1,0 +1,11 @@
+﻿node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.pdf
+START_HERE.md
+Build_Log.md
+*.log
+coverage/
+.DS_Store
