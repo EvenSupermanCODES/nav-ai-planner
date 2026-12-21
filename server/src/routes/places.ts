@@ -32,11 +32,23 @@ placesRouter.post('/origin-gps', async (req, res, next) => {
       res.status(422).json({ error: 'GPS reading too inaccurate (>150m). Use manual origin or retry.' });
       return;
     }
+    let resolvedLabel = parsed.data.label;
+    if (!resolvedLabel) {
+      try {
+        const maps = getMapsProvider();
+        resolvedLabel = (await maps.reverseGeocode(parsed.data.lat, parsed.data.lng)) ?? undefined;
+      } catch {
+        resolvedLabel = undefined;
+      }
+      if (!resolvedLabel) {
+        resolvedLabel = `GPS (${parsed.data.lat.toFixed(3)}, ${parsed.data.lng.toFixed(3)})`;
+      }
+    }
     const ref = await saveGpsOrigin(
       req.authUser!.id,
       parsed.data.lat,
       parsed.data.lng,
-      parsed.data.label
+      resolvedLabel
     );
     res.status(201).json({
       originRef: ref.refId,

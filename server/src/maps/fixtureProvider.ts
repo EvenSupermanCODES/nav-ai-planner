@@ -182,6 +182,20 @@ export class FixtureMapsProvider implements MapsProvider {
     return matchFixtures(rawQuery, 3);
   }
 
+  async reverseGeocode(lat: number, lng: number): Promise<string | null> {
+    let closest: { label: string; dist: number } | null = null;
+    for (const p of FIXTURE_PLACES) {
+      const dist = haversineMeters({ lat, lng }, p);
+      if (!closest || dist < closest.dist) {
+        closest = { label: p.label, dist };
+      }
+    }
+    if (closest && closest.dist <= 500) {
+      return `Near ${closest.label}`;
+    }
+    return `St. John's Area (${lat.toFixed(3)}, ${lng.toFixed(3)})`;
+  }
+
   async searchPlaces(rawQuery: string, opts?: { maxResults?: number }): Promise<PlaceCandidate[]> {
     return matchFixtures(rawQuery, opts?.maxResults ?? 3);
   }

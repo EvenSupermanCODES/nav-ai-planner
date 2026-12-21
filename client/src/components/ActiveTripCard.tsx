@@ -1,0 +1,166 @@
+import type { ActiveTrip } from '../api';
+import {
+  accessibilityMeta,
+  formatDistanceKm,
+  formatDuration,
+  providerBadgeClass,
+} from '../utils/format';
+
+interface ActiveTripCardProps {
+  activeTrip: ActiveTrip | null;
+  loading: boolean;
+  error: string | null;
+  busyStopId: string | null;
+  tripActionBusy: 'complete' | 'cancel' | null;
+  onCompleteStop: (tripId: string, stopId: string) => void;
+  onCompleteTrip: (tripId: string) => void;
+  onCancelTrip: (tripId: string) => void;
+}
+
+export function ActiveTripCard({
+  activeTrip,
+  loading,
+  error,
+  busyStopId,
+  tripActionBusy,
+  onCompleteStop,
+  onCompleteTrip,
+  onCancelTrip,
+}: ActiveTripCardProps) {
+  return (
+    <section className="card" aria-label="Active Trip">
+      <div className="section-header">
+        <h2>Active Trip</h2>
+        {activeTrip && (
+          <div className="badge-row">
+            <span className={`badge ${providerBadgeClass(activeTrip.providerMode)}`}>
+              {activeTrip.providerMode.toUpperCase()}
+            </span>
+            <span className="badge badge-subtle">v{activeTrip.version}</span>
+          </div>
+        )}
+      </div>
+
+      {loading ? (
+        <p className="muted small">Loading active trip...</p>
+      ) : error ? (
+        <div className="alert alert-danger">{error}</div>
+      ) : !activeTrip ? (
+        <p className="muted small">
+          No active trip. Plan and confirm a route above to start navigating.
+        </p>
+      ) : (
+        <div className="active-trip-body">
+          <div className="metrics-grid">
+            <div className="metric-box">
+              <span className="metric-label">Distance</span>
+              <strong className="metric-value">
+                {formatDistanceKm(activeTrip.distanceM)}
+              </strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Drive / Rem. Visit</span>
+              <strong className="metric-value">
+                {formatDuration(activeTrip.driveDurationS)} /{' '}
+                {formatDuration(activeTrip.visitDurationS)}
+              </strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Local ETA</span>
+              <strong className="metric-value">{activeTrip.etaLocal}</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">History</span>
+              <strong className="metric-value">
+                {activeTrip.historyOptIn ? 'Opted in' : 'Not saved'}
+              </strong>
+            </div>
+          </div>
+
+          {activeTrip.deadlineUtc && (
+            <div className="deadline-row">
+              <span
+                className={`badge ${
+                  activeTrip.deadlineFeasible ? 'badge-accessible' : 'badge-danger'
+                }`}
+              >
+                {activeTrip.deadlineFeasible ? 'On Time (Feasible)' : 'Misses Deadline'}
+              </span>
+              {activeTrip.slackMinutes !== null && (
+                <span className="muted small">
+                  {activeTrip.slackMinutes >= 0
+                    ? `${activeTrip.slackMinutes} min buffer`
+                    : `${Math.abs(activeTrip.slackMinutes)} min late`}
+                </span>
+              )}
+            </div>
+          )}
+
+          <ul className="active-waypoints">
+            <li>
+              <span className="marker-pill marker-origin">S</span>
+              <span className="active-stop-text">
+                <strong>{activeTrip.origin.label}</strong>
+              </span>
+            </li>
+            {activeTrip.stops.map((stop) => {
+              const acc = accessibilityMeta(stop.accessibility_status);
+              const isDone = Boolean(stop.completed_at);
+              const isStopBusy = busyStopId === stop.id;
+              return (
+                <li key={stop.id} className={isDone ? 'waypoint-done' : ''}>
+                  <span className="marker-pill marker-stop">{stop.position}</span>
+                  <div className="active-stop-row">
+                    <div className="active-stop-text">
+                      <span className={isDone ? 'text-strike' : ''}>
+                        {stop.label}{' '}
+                        <span className="muted tiny">({stop.visit_minutes} min)</span>
+                      </span>
+                      <span className={`badge ${acc.className}`}>Access: {acc.label}</span>
+                      {isDone && <span className="badge badge-accessible">Done</span>}
+                    </div>
+                    {!isDone && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        disabled={isStopBusy || tripActionBusy !== null}
+                        onClick={() => onCompleteStop(activeTrip.id, stop.id)}
+                      >
+                        {isStopBusy ? 'Saving...' : 'Mark Done'}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+            <li>
+              <span className="marker-pill marker-dest">D</span>
+              <span className="active-stop-text">
+                <strong>{activeTrip.destination.label}</strong>
+              </span>
+            </li>
+          </ul>
+
+          <div className="button-row">
+            <button
+              type="button"
+              className="btn btn-success btn-sm"
+              disabled={tripActionBusy !== null || busyStopId !== null}
+              onClick={() => onCompleteTrip(activeTrip.id)}
+            >
+              {tripActionBusy === 'complete' ? 'Completing...' : 'Complete Trip'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={tripActionBusy !== null || busyStopId !== null}
+              onClick={() => onCancelTrip(activeTrip.id)}
+            >
+              {tripActionBusy === 'cancel' ? 'Cancelling...' : 'Cancel Trip'}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

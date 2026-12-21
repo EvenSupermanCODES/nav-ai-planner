@@ -48,6 +48,7 @@ export class MapsError extends Error {
 export interface MapsProvider {
   readonly mode: 'live' | 'fixture';
   geocode(query: string): Promise<PlaceCandidate[]>;
+  reverseGeocode(lat: number, lng: number): Promise<string | null>;
   searchPlaces(query: string, opts?: { maxResults?: number; near?: { lat: number; lng: number } }): Promise<PlaceCandidate[]>;
   computeRoute(origin: RouteWaypoint, stops: RouteWaypoint[], destination: RouteWaypoint): Promise<RouteResult>;
 }

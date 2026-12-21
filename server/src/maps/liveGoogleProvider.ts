@@ -16,6 +16,17 @@ function parseDurationSeconds(raw?: string): number {
   return m ? Math.round(Number(m[1])) : 0;
 }
 
+function formatConciseAreaLabel(formattedAddress: string): string | null {
+  const parts = formattedAddress
+    .split(',')
+    .map((p) => p.trim().replace(/^\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?\s+/, '').trim())
+    .filter((p) => p.length > 0 && !/^\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?$/.test(p));
+  if (parts.length === 0) return null;
+  const concise = parts.slice(0, 2).join(', ');
+  const label = `Near ${concise}`;
+  return label.length > 80 ? `${label.slice(0, 77).trimEnd()}...` : label;
+}
+
 function mapAccessibility(opts?: {
   wheelchairAccessibleParking?: boolean;
   wheelchairAccessibleEntrance?: boolean;
@@ -102,6 +113,26 @@ export class LiveGoogleMapsProvider implements MapsProvider {
         source: 'geocoding_v4',
         accessibilityStatus: 'unknown',
       }));
+  }
+
+  async reverseGeocode(lat: number, lng: number): Promise<string | null> {
+    try {
+      const url = `https://geocode.googleapis.com/v4/geocode/location/${lat},${lng}`;
+      const data = await this.callGoogle<{
+        results?: Array<{ formattedAddress?: string }>;
+      }>('geocoding_v4', url, {
+        method: 'GET',
+        headers: {
+          'X-Goog-Api-Key': config.GOOGLE_MAPS_SERVER_KEY,
+          'X-Goog-FieldMask': 'results.formattedAddress',
+        },
+      });
+      const formatted = data.results?.[0]?.formattedAddress;
+      if (!formatted) return null;
+      return formatConciseAreaLabel(formatted);
+    } catch {
+      return null;
+    }
   }
 
   async searchPlaces(

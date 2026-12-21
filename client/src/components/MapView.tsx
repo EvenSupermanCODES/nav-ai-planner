@@ -7,6 +7,12 @@ const ST_JOHNS_CENTER: google.maps.LatLngLiteral = {
   lng: -52.7126,
 };
 
+const PIN_COLORS = {
+  origin: '#16a34a',
+  stop: '#2563eb',
+  destination: '#dc2626',
+} as const;
+
 export interface MapMarkerPoint {
   lat: number;
   lng: number;
@@ -43,6 +49,38 @@ function loadGoogleMapsOnce(apiKey: string): Promise<LoadedGoogleMaps> {
       });
   }
   return googleMapsPromise;
+}
+
+function escapeXmlText(text: string): string {
+  return text.replace(/[<>&'"]/g, (ch) => {
+    switch (ch) {
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '&':
+        return '&amp;';
+      case "'":
+        return '&apos;';
+      case '"':
+        return '&quot;';
+      default:
+        return ch;
+    }
+  });
+}
+
+function buildPinSvgDataUri(fillColor: string, badgeText: string): string {
+  const safeText = escapeXmlText(badgeText);
+  const fontSize = safeText.length > 1 ? 11 : 13;
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="42" viewBox="0 0 32 42">`,
+    `<path d="M16 1.5C8.54 1.5 2.5 7.54 2.5 15c0 9.6 11.4 23.1 12.75 24.65a1 1 0 0 0 1.5 0C18.1 38.1 29.5 24.6 29.5 15 29.5 7.54 23.46 1.5 16 1.5z" fill="${fillColor}" stroke="#ffffff" stroke-width="2.2"/>`,
+    `<circle cx="16" cy="15" r="9.5" fill="rgba(0,0,0,0.14)"/>`,
+    `<text x="16" y="19.5" text-anchor="middle" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="${fontSize}" font-weight="800">${safeText}</text>`,
+    `</svg>`,
+  ].join('');
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
 interface ResolvedDisplayRoute {
@@ -197,7 +235,7 @@ export function MapView(props: MapViewProps) {
     };
   }, [apiKey]);
 
-  // Render polyline + markers whenever route data or map readiness changes
+  // Render polyline + color-coded SVG pin markers whenever route data or map readiness changes
   useEffect(() => {
     if (status !== 'ready' || !mapRef.current || typeof google === 'undefined') {
       return;
@@ -242,17 +280,23 @@ export function MapView(props: MapViewProps) {
       }
     }
 
-    const addMarker = (point: MapMarkerPoint, badgeText: string, titlePrefix: string) => {
+    const addMarker = (
+      point: MapMarkerPoint,
+      badgeText: string,
+      titlePrefix: string,
+      fillColor: string,
+      zIndex: number
+    ) => {
       const position = { lat: point.lat, lng: point.lng };
       const marker = new google.maps.Marker({
         position,
         map,
+        zIndex,
         title: `${titlePrefix}: ${point.label}`,
-        label: {
-          text: badgeText,
-          color: '#ffffff',
-          fontWeight: '700',
-          fontSize: '12px',
+        icon: {
+          url: buildPinSvgDataUri(fillColor, badgeText),
+          scaledSize: new google.maps.Size(32, 42),
+          anchor: new google.maps.Point(16, 42),
         },
       });
       markersRef.current.push(marker);
@@ -261,15 +305,15 @@ export function MapView(props: MapViewProps) {
     };
 
     if (display.origin) {
-      addMarker(display.origin, 'O', 'Origin');
+      addMarker(display.origin, 'S', 'Start', PIN_COLORS.origin, 30);
     }
 
     display.stops.forEach((stop, index) => {
-      addMarker(stop, String(index + 1), `Stop ${index + 1}`);
+      addMarker(stop, String(index + 1), `Stop ${index + 1}`, PIN_COLORS.stop, 20 + index);
     });
 
     if (display.destination) {
-      addMarker(display.destination, 'D', 'Destination');
+      addMarker(display.destination, 'D', 'Destination', PIN_COLORS.destination, 40);
     }
 
     if (pointCount > 1) {
@@ -324,7 +368,7 @@ export function MapView(props: MapViewProps) {
               </span>
             </div>
             <div className="map-fallback-row">
-              <strong>Origin (O):</strong>
+              <strong>Start (S):</strong>
               <span>{display.origin ? display.origin.label : 'Not set'}</span>
             </div>
             <div className="map-fallback-row">
@@ -358,10 +402,10 @@ export function MapView(props: MapViewProps) {
         <div className="map-overlay-chip">
           <span>
             {display.source === 'preview'
-              ? 'Showing Route Preview'
+              ? 'Route Preview'
               : display.source === 'active'
-                ? 'Showing Active Trip'
-                : 'Showing Selected Waypoints'}
+                ? 'Active Trip'
+                : 'Selected Waypoints'}
           </span>
           {display.providerMode && (
             <span className={`badge ${display.providerMode === 'live' ? 'badge-live' : 'badge-fixture'}`}>
@@ -370,6 +414,17 @@ export function MapView(props: MapViewProps) {
           )}
         </div>
       )}
+      <div className="map-legend-chip" aria-label="Map pin legend">
+        <span className="legend-item">
+          <span className="marker-pill marker-origin marker-pill-xs">S</span> Start
+        </span>
+        <span className="legend-item">
+          <span className="marker-pill marker-stop marker-pill-xs">1</span> Stop
+        </span>
+        <span className="legend-item">
+          <span className="marker-pill marker-dest marker-pill-xs">D</span> Dest
+        </span>
+      </div>
       <div ref={containerRef} className="map-canvas" />
     </div>
   );

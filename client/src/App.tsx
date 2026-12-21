@@ -4,12 +4,32 @@ import {
   ApiError,
   type AccessibilityStatus,
   type ActiveTrip,
+  type AiClarifyingPlanResponse,
+  type AiFallbackManualResponse,
   type AuthUser,
+  type CandidatePlaceSummary,
   type HealthResponse,
   type PlaceCandidate,
-  type PlanTripResponse,
+  type PrivacySummaryResponse,
+  type ReadyPlanDraft,
+  type SavedAddress,
+  type TripHistoryEntry,
+  type UserPreference,
 } from './api';
-import { MapView } from './components/MapView';
+import { ActiveTripCard } from './components/ActiveTripCard';
+import { HistorySavedTab } from './components/HistorySavedTab';
+import { MapView, type MapMarkerPoint } from './components/MapView';
+import { PreferencesPrivacyTab } from './components/PreferencesPrivacyTab';
+import { RoutePreviewCard } from './components/RoutePreviewCard';
+import {
+  accessibilityMeta,
+  formatPreferenceValue,
+  preferenceDisplayLabel,
+  providerBadgeClass,
+} from './utils/format';
+
+type SidebarTab = 'plan' | 'history' | 'preferences';
+type PlannerMode = 'ai' | 'manual';
 
 interface SelectedOrigin {
   refId: string;
@@ -17,47 +37,35 @@ interface SelectedOrigin {
   formattedAddress?: string;
   lat: number;
   lng: number;
-  source: 'gps' | 'manual';
+  source: 'gps' | 'manual' | 'saved';
+}
+
+interface SelectedDestination {
+  refId: string;
+  label: string;
+  formattedAddress: string;
+  lat?: number;
+  lng?: number;
+  accessibilityStatus: AccessibilityStatus;
 }
 
 interface SelectedStop {
   refId: string;
   label: string;
   formattedAddress: string;
-  lat: number;
-  lng: number;
+  lat?: number;
+  lng?: number;
   visitMinutes: number;
   accessibilityStatus: AccessibilityStatus;
 }
 
 const MAX_STOPS = 6;
 
-function formatDistanceKm(meters: number): string {
-  return `${(meters / 1000).toFixed(1)} km`;
-}
-
-function formatDuration(seconds: number): string {
-  const totalMins = Math.max(0, Math.round(seconds / 60));
-  if (totalMins < 60) {
-    return `${totalMins} min`;
-  }
-  const hrs = Math.floor(totalMins / 60);
-  const mins = totalMins % 60;
-  return mins > 0 ? `${hrs} hr ${mins} min` : `${hrs} hr`;
-}
-
-function accessibilityMeta(status: AccessibilityStatus): { label: string; className: string } {
-  switch (status) {
-    case 'accessible':
-      return { label: 'Accessible', className: 'badge-accessible' };
-    case 'limited':
-      return { label: 'Limited Access', className: 'badge-warn' };
-    case 'not_accessible':
-      return { label: 'Not Accessible', className: 'badge-danger' };
-    default:
-      return { label: 'Unknown', className: 'badge-unknown' };
-  }
-}
+const AI_EXAMPLE_PROMPTS = [
+  'Avalon Mall with gas & coffee',
+  'Take me to the mall',
+  'Village Shopping Centre with pharmacy and coffee',
+] as const;
 
 export function App() {
   // Server health & auth state
@@ -68,9 +76,14 @@ export function App() {
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Origin state (GPS or manual fallback)
+  // Navigation tabs & planner mode
+  const [activeTab, setActiveTab] = useState<SidebarTab>('plan');
+  const [plannerMode, setPlannerMode] = useState<PlannerMode>('ai');
+
+  // Origin state (GPS, manual search, or saved address)
   const [origin, setOrigin] = useState<SelectedOrigin | null>(null);
   const [gpsBusy, setGpsBusy] = useState<boolean>(false);
+  const [savedOriginBusyId, setSavedOriginBusyId] = useState<string | null>(null);
   const [gpsFallbackBanner, setGpsFallbackBanner] = useState<string | null>(null);
   const [showManualOrigin, setShowManualOrigin] = useState<boolean>(false);
   const [originQuery, setOriginQuery] = useState<string>('');
@@ -79,25 +92,33 @@ export function App() {
   const [originSearchError, setOriginSearchError] = useState<string | null>(null);
   const manualOriginInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Destination state (verified via kind: 'geocode')
+  // AI Planner state
+  const [aiPrompt, setAiPrompt] = useState<string>('');
+  const [aiBusy, setAiBusy] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiClarification, setAiClarification] = useState<AiClarifyingPlanResponse | null>(null);
+  const [aiReplyText, setAiReplyText] = useState<string>('');
+  const [aiFallback, setAiFallback] = useState<AiFallbackManualResponse | null>(null);
+
+  // Manual Destination state (verified via kind: 'geocode')
   const [destQuery, setDestQuery] = useState<string>('');
   const [destCandidates, setDestCandidates] = useState<PlaceCandidate[]>([]);
   const [destSearchBusy, setDestSearchBusy] = useState<boolean>(false);
   const [destSearchError, setDestSearchError] = useState<string | null>(null);
-  const [destination, setDestination] = useState<PlaceCandidate | null>(null);
+  const [destination, setDestination] = useState<SelectedDestination | null>(null);
 
-  // Intermediate stops state (verified via kind: 'search')
+  // Manual Intermediate stops state (verified via kind: 'search')
   const [stopQuery, setStopQuery] = useState<string>('');
   const [stopCandidates, setStopCandidates] = useState<PlaceCandidate[]>([]);
   const [stopSearchBusy, setStopSearchBusy] = useState<boolean>(false);
   const [stopSearchError, setStopSearchError] = useState<string | null>(null);
   const [stops, setStops] = useState<SelectedStop[]>([]);
 
-  // Optional deadline input (local datetime string)
+  // Optional arrival deadline input (shared across AI & Manual)
   const [deadlineLocal, setDeadlineLocal] = useState<string>('');
 
-  // Route preview & confirmation state
-  const [planDraft, setPlanDraft] = useState<PlanTripResponse | null>(null);
+  // Shared Route preview & confirmation state
+  const [planDraft, setPlanDraft] = useState<ReadyPlanDraft | null>(null);
   const [planBusy, setPlanBusy] = useState<boolean>(false);
   const [planError, setPlanError] = useState<string | null>(null);
   const [historyOptIn, setHistoryOptIn] = useState<boolean>(false);
@@ -110,8 +131,20 @@ export function App() {
   const [activeTrip, setActiveTrip] = useState<ActiveTrip | null>(null);
   const [activeTripLoading, setActiveTripLoading] = useState<boolean>(false);
   const [activeTripError, setActiveTripError] = useState<string | null>(null);
+  const [busyStopId, setBusyStopId] = useState<string | null>(null);
+  const [tripActionBusy, setTripActionBusy] = useState<'complete' | 'cancel' | null>(null);
 
-  const resetSessionDraftState = useCallback(() => {
+  // Capability D state: preferences, saved addresses, history, privacy summary
+  const [preferences, setPreferences] = useState<UserPreference[]>([]);
+  const [preferencesLoading, setPreferencesLoading] = useState<boolean>(false);
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>([]);
+  const [savedAddressesLoading, setSavedAddressesLoading] = useState<boolean>(false);
+  const [tripHistory, setTripHistory] = useState<TripHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [privacySummary, setPrivacySummary] = useState<PrivacySummaryResponse | null>(null);
+  const [privacyLoading, setPrivacyLoading] = useState<boolean>(false);
+
+  const clearDraftWorkspace = useCallback(() => {
     planRequestSeqRef.current += 1;
     setOrigin(null);
     setGpsFallbackBanner(null);
@@ -119,6 +152,11 @@ export function App() {
     setOriginQuery('');
     setOriginCandidates([]);
     setOriginSearchError(null);
+    setAiPrompt('');
+    setAiError(null);
+    setAiClarification(null);
+    setAiReplyText('');
+    setAiFallback(null);
     setDestQuery('');
     setDestCandidates([]);
     setDestSearchError(null);
@@ -135,12 +173,25 @@ export function App() {
     setConfirmNotice(null);
     setActiveTrip(null);
     setActiveTripError(null);
+    setBusyStopId(null);
+    setTripActionBusy(null);
   }, []);
+
+  const resetAllAccountState = useCallback(() => {
+    clearDraftWorkspace();
+    setPreferences([]);
+    setSavedAddresses([]);
+    setTripHistory([]);
+    setPrivacySummary(null);
+  }, [clearDraftWorkspace]);
 
   const invalidatePreview = useCallback(() => {
     planRequestSeqRef.current += 1;
     setPlanDraft(null);
     setPlanError(null);
+    setAiError(null);
+    setAiClarification(null);
+    setAiReplyText('');
     setConfirmError(null);
     setHistoryOptIn(false);
   }, []);
@@ -155,14 +206,80 @@ export function App() {
       }
     } catch (err) {
       if (signal?.aborted) return;
-      const msg = err instanceof Error ? err.message : 'Failed to load active trip.';
-      setActiveTripError(msg);
+      setActiveTripError(err instanceof Error ? err.message : 'Failed to load active trip.');
     } finally {
       if (!signal?.aborted) {
         setActiveTripLoading(false);
       }
     }
   }, []);
+
+  const hydratePreferences = useCallback(async (signal?: AbortSignal) => {
+    setPreferencesLoading(true);
+    try {
+      const res = await api.getPreferences(signal);
+      if (!signal?.aborted) setPreferences(res.preferences);
+    } catch {
+      if (!signal?.aborted) setPreferences([]);
+    } finally {
+      if (!signal?.aborted) setPreferencesLoading(false);
+    }
+  }, []);
+
+  const hydrateSavedAddresses = useCallback(async (signal?: AbortSignal) => {
+    setSavedAddressesLoading(true);
+    try {
+      const res = await api.getSavedAddresses(signal);
+      if (!signal?.aborted) setSavedAddresses(res.addresses);
+    } catch {
+      if (!signal?.aborted) setSavedAddresses([]);
+    } finally {
+      if (!signal?.aborted) setSavedAddressesLoading(false);
+    }
+  }, []);
+
+  const hydrateTripHistory = useCallback(async (signal?: AbortSignal) => {
+    setHistoryLoading(true);
+    try {
+      const res = await api.getTripHistory(signal);
+      if (!signal?.aborted) setTripHistory(res.trips);
+    } catch {
+      if (!signal?.aborted) setTripHistory([]);
+    } finally {
+      if (!signal?.aborted) setHistoryLoading(false);
+    }
+  }, []);
+
+  const hydratePrivacySummary = useCallback(async (signal?: AbortSignal) => {
+    setPrivacyLoading(true);
+    try {
+      const res = await api.getPrivacySummary(signal);
+      if (!signal?.aborted) setPrivacySummary(res);
+    } catch {
+      if (!signal?.aborted) setPrivacySummary(null);
+    } finally {
+      if (!signal?.aborted) setPrivacyLoading(false);
+    }
+  }, []);
+
+  const hydrateAllUserData = useCallback(
+    async (signal?: AbortSignal) => {
+      await Promise.all([
+        hydrateActiveTrip(signal),
+        hydratePreferences(signal),
+        hydrateSavedAddresses(signal),
+        hydrateTripHistory(signal),
+        hydratePrivacySummary(signal),
+      ]);
+    },
+    [
+      hydrateActiveTrip,
+      hydratePreferences,
+      hydrateSavedAddresses,
+      hydrateTripHistory,
+      hydratePrivacySummary,
+    ]
+  );
 
   // Initial load: health check + session hydration
   useEffect(() => {
@@ -188,7 +305,7 @@ export function App() {
         if (controller.signal.aborted) return;
         setUser(res.user);
         setAuthLoading(false);
-        await hydrateActiveTrip(controller.signal);
+        await hydrateAllUserData(controller.signal);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -201,16 +318,16 @@ export function App() {
       });
 
     return () => controller.abort();
-  }, [hydrateActiveTrip]);
+  }, [hydrateAllUserData]);
 
   const handleDemoLogin = async (username: 'alice' | 'bob') => {
     setAuthBusy(true);
     setAuthError(null);
     try {
       const res = await api.demoLogin(username);
-      resetSessionDraftState();
+      resetAllAccountState();
       setUser(res.user);
-      await hydrateActiveTrip();
+      await hydrateAllUserData();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Demo login failed.');
     } finally {
@@ -223,7 +340,7 @@ export function App() {
     setAuthError(null);
     try {
       await api.logout();
-      resetSessionDraftState();
+      resetAllAccountState();
       setUser(null);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign out failed.');
@@ -232,7 +349,18 @@ export function App() {
     }
   };
 
-  // Origin: Browser GPS with graceful fallback that preserves entered stops & destination
+  const parseDeadlineUtc = (): { ok: true; value: string | null } | { ok: false; error: string } => {
+    if (!deadlineLocal.trim()) {
+      return { ok: true, value: null };
+    }
+    const parsed = new Date(deadlineLocal);
+    if (Number.isNaN(parsed.getTime())) {
+      return { ok: false, error: 'Invalid arrival deadline date/time.' };
+    }
+    return { ok: true, value: parsed.toISOString() };
+  };
+
+  // Origin: Browser GPS with graceful fallback preserving entered prompt/stops/destination
   const handleUseBrowserGps = () => {
     setGpsFallbackBanner(null);
     setOriginSearchError(null);
@@ -241,7 +369,7 @@ export function App() {
     if (!navigator.geolocation) {
       setShowManualOrigin(true);
       setGpsFallbackBanner(
-        'Browser geolocation is not supported here. Search for a manual starting location below — your stops and destination are preserved.'
+        'Browser geolocation is not supported. Search for a manual origin below — your route inputs are preserved.'
       );
       setTimeout(() => manualOriginInputRef.current?.focus(), 0);
       return;
@@ -257,7 +385,7 @@ export function App() {
           setGpsBusy(false);
           setShowManualOrigin(true);
           setGpsFallbackBanner(
-            `GPS accuracy (${roundedAccuracy}m) is outside the 150m limit. Enter a manual starting location below — your stops and destination are preserved.`
+            `GPS accuracy (${roundedAccuracy}m) exceeds the 150m limit. Pick a manual or saved origin — your route inputs are preserved.`
           );
           setTimeout(() => manualOriginInputRef.current?.focus(), 0);
           return;
@@ -283,7 +411,7 @@ export function App() {
         } catch (err) {
           setShowManualOrigin(true);
           setGpsFallbackBanner(
-            `${err instanceof Error ? err.message : 'Could not verify GPS origin.'} Use manual origin search below — your stops and destination are preserved.`
+            `${err instanceof Error ? err.message : 'Could not verify GPS origin.'} Use manual or saved origin below.`
           );
           setTimeout(() => manualOriginInputRef.current?.focus(), 0);
         } finally {
@@ -302,7 +430,7 @@ export function App() {
           reason = 'Browser GPS request timed out.';
         }
         setGpsFallbackBanner(
-          `${reason} Enter a manual origin below — any stops and destination you already entered are preserved.`
+          `${reason} Pick a saved address or search manually below — your inputs are preserved.`
         );
         setTimeout(() => manualOriginInputRef.current?.focus(), 0);
       },
@@ -312,6 +440,37 @@ export function App() {
         maximumAge: 30000,
       }
     );
+  };
+
+  const handleUseSavedAddressAsOrigin = async (address: SavedAddress, switchToPlanTab = false) => {
+    setSavedOriginBusyId(address.id);
+    setOriginSearchError(null);
+    setGpsFallbackBanner(null);
+    setConfirmNotice(null);
+    try {
+      const minted = await api.savedAddressToRef(address.id);
+      invalidatePreview();
+      setOrigin({
+        refId: minted.refId,
+        label: minted.label,
+        formattedAddress: minted.formattedAddress,
+        lat: minted.lat,
+        lng: minted.lng,
+        source: 'saved',
+      });
+      setShowManualOrigin(false);
+      setOriginCandidates([]);
+      if (switchToPlanTab) {
+        setActiveTab('plan');
+      }
+    } catch (err) {
+      setOriginSearchError(
+        err instanceof Error ? err.message : 'Could not activate saved address as origin.'
+      );
+      throw err;
+    } finally {
+      setSavedOriginBusyId(null);
+    }
   };
 
   // Manual Origin search (POST /api/places/resolve)
@@ -328,7 +487,7 @@ export function App() {
       const res = await api.resolvePlaces({ query: q, kind: 'geocode', maxResults: 5 });
       setOriginCandidates(res.candidates);
       if (res.candidates.length === 0) {
-        setOriginSearchError('No matching verified places found. Try a street address or landmark.');
+        setOriginSearchError('No matching verified places found.');
       }
     } catch (err) {
       setOriginSearchError(err instanceof Error ? err.message : 'Origin lookup failed.');
@@ -348,11 +507,112 @@ export function App() {
       source: 'manual',
     });
     setOriginCandidates([]);
+    setShowManualOrigin(false);
     setGpsFallbackBanner(null);
     setConfirmNotice(null);
   };
 
-  // Destination search (POST /api/places/resolve with kind: 'geocode')
+  // AI Planner execution (initial plan, candidate pick, or clarification reply)
+  const runAiPlan = async (params: {
+    prompt: string;
+    draftId?: string;
+    selectedRefId?: string;
+  }) => {
+    if (!origin) {
+      setAiError('Select a verified origin (GPS, Manual, or Saved) before planning with AI.');
+      return;
+    }
+    const cleanPrompt = params.prompt.trim();
+    if (!cleanPrompt) {
+      setAiError('Describe your trip (e.g., "Avalon Mall with gas & coffee").');
+      return;
+    }
+
+    const deadlineCheck = parseDeadlineUtc();
+    if (!deadlineCheck.ok) {
+      setAiError(deadlineCheck.error);
+      return;
+    }
+
+    const requestSeq = ++planRequestSeqRef.current;
+    setAiBusy(true);
+    setAiError(null);
+    setPlanError(null);
+    setConfirmError(null);
+    setConfirmNotice(null);
+    setHistoryOptIn(false);
+
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/St_Johns';
+
+    try {
+      const res = await api.planTripAi({
+        originRef: origin.refId,
+        prompt: cleanPrompt,
+        draftId: params.draftId,
+        selectedRefId: params.selectedRefId,
+        deadlineUtc: deadlineCheck.value,
+        timezone: browserTz,
+      });
+
+      // Ignore late responses superseded by newer user actions
+      if (planRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+
+      if (res.status === 'fallback_manual') {
+        setAiClarification(null);
+        setPlanDraft(null);
+        setAiFallback(res);
+        setPlannerMode('manual');
+        return;
+      }
+
+      setAiFallback(null);
+      if (res.status === 'clarifying') {
+        setPlanDraft(null);
+        setAiClarification(res);
+        setAiReplyText('');
+      } else {
+        setAiClarification(null);
+        setAiReplyText('');
+        setPlanDraft(res);
+      }
+    } catch (err) {
+      if (planRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      setAiError(err instanceof Error ? err.message : 'AI planning request failed.');
+    } finally {
+      if (planRequestSeqRef.current === requestSeq) {
+        setAiBusy(false);
+      }
+    }
+  };
+
+  const handleAiPlanSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await runAiPlan({ prompt: aiPrompt });
+  };
+
+  const handleAiSelectCandidate = async (candidate: CandidatePlaceSummary) => {
+    if (!aiClarification) return;
+    await runAiPlan({
+      prompt: `Selected ${candidate.label}`,
+      draftId: aiClarification.draft,
+      selectedRefId: candidate.refId,
+    });
+  };
+
+  const handleAiReplySubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!aiClarification) return;
+    await runAiPlan({
+      prompt: aiReplyText,
+      draftId: aiClarification.draft,
+    });
+  };
+
+  // Manual Destination search (POST /api/places/resolve with kind: 'geocode')
   const handleSearchDestination = async (e: FormEvent) => {
     e.preventDefault();
     const q = destQuery.trim();
@@ -375,14 +635,14 @@ export function App() {
     }
   };
 
-  const handleSelectDestination = (candidate: PlaceCandidate) => {
+  const handleSelectDestination = (candidate: SelectedDestination) => {
     invalidatePreview();
     setDestination(candidate);
     setDestCandidates([]);
     setConfirmNotice(null);
   };
 
-  // Intermediate stop search (POST /api/places/resolve with kind: 'search')
+  // Manual Intermediate stop search (POST /api/places/resolve with kind: 'search')
   const handleSearchStops = async (e: FormEvent) => {
     e.preventDefault();
     const q = stopQuery.trim();
@@ -405,7 +665,7 @@ export function App() {
     }
   };
 
-  const handleAddStop = (candidate: PlaceCandidate) => {
+  const handleAddStop = (candidate: SelectedDestination) => {
     if (stops.length >= MAX_STOPS) {
       setStopSearchError(`Maximum of ${MAX_STOPS} intermediate stops allowed.`);
       return;
@@ -447,21 +707,17 @@ export function App() {
     );
   };
 
-  // Preview Route (POST /api/trips/plan, mode: 'manual')
+  // Manual Preview Route (POST /api/trips/plan, mode: 'manual')
   const handlePreviewRoute = async () => {
     if (!origin || !destination) {
       setPlanError('Select both a verified origin and a verified destination first.');
       return;
     }
 
-    let deadlineUtc: string | null = null;
-    if (deadlineLocal.trim()) {
-      const parsed = new Date(deadlineLocal);
-      if (Number.isNaN(parsed.getTime())) {
-        setPlanError('Invalid arrival deadline date/time.');
-        return;
-      }
-      deadlineUtc = parsed.toISOString();
+    const deadlineCheck = parseDeadlineUtc();
+    if (!deadlineCheck.ok) {
+      setPlanError(deadlineCheck.error);
+      return;
     }
 
     const requestSeq = ++planRequestSeqRef.current;
@@ -479,11 +735,10 @@ export function App() {
         originRef: origin.refId,
         stops: stops.map((s) => ({ refId: s.refId, visitMinutes: s.visitMinutes })),
         destinationRef: destination.refId,
-        deadlineUtc,
+        deadlineUtc: deadlineCheck.value,
         timezone: browserTz,
       });
 
-      // Ignore stale/late response if inputs or newer plan superseded it
       if (planRequestSeqRef.current !== requestSeq) {
         return;
       }
@@ -500,7 +755,7 @@ export function App() {
     }
   };
 
-  // Confirm Trip (POST /api/trips/confirm with Idempotency-Key: crypto.randomUUID())
+  // Confirm Trip (POST /api/trips/confirm with Idempotency-Key)
   const handleConfirmTrip = async () => {
     if (!planDraft) return;
     setConfirmBusy(true);
@@ -516,13 +771,15 @@ export function App() {
         crypto.randomUUID()
       );
       setPlanDraft(null);
+      setAiClarification(null);
+      setAiFallback(null);
       setHistoryOptIn(false);
       setConfirmNotice(
-        `Trip confirmed (${confirmed.preview.providerMode.toUpperCase()} mode). ${
-          confirmed.historyOptIn ? 'Saved to opt-in history (30-day retention).' : 'Not saved to history.'
+        `Trip confirmed (${confirmed.preview.providerMode.toUpperCase()}). ${
+          confirmed.historyOptIn ? 'Saved to opt-in history (30-day TTL).' : 'Not saved to history.'
         }`
       );
-      await hydrateActiveTrip();
+      await Promise.all([hydrateActiveTrip(), hydrateTripHistory(), hydratePrivacySummary()]);
     } catch (err) {
       setConfirmError(err instanceof Error ? err.message : 'Could not confirm trip.');
     } finally {
@@ -530,32 +787,106 @@ export function App() {
     }
   };
 
-  const handleCancelPreview = () => {
-    invalidatePreview();
+  // Active Trip Actions: Mark Stop Done, Complete Trip, Cancel Trip
+  const handleCompleteStop = async (tripId: string, stopId: string) => {
+    setBusyStopId(stopId);
+    setActiveTripError(null);
+    try {
+      const res = await api.completeTripStop(tripId, stopId);
+      setActiveTrip(res.trip);
+    } catch (err) {
+      setActiveTripError(err instanceof Error ? err.message : 'Could not mark stop done.');
+    } finally {
+      setBusyStopId(null);
+    }
   };
 
-  const providerBadgeMode = health?.mapsMode;
+  const handleCompleteTrip = async (tripId: string) => {
+    setTripActionBusy('complete');
+    setActiveTripError(null);
+    try {
+      const res = await api.completeTrip(tripId);
+      setActiveTrip(null);
+      setConfirmNotice(
+        res.retainedInHistory
+          ? 'Trip completed and saved in your opt-in history.'
+          : 'Trip completed and cleared (not opted into history).'
+      );
+      await Promise.all([hydrateTripHistory(), hydratePrivacySummary()]);
+    } catch (err) {
+      setActiveTripError(err instanceof Error ? err.message : 'Could not complete trip.');
+    } finally {
+      setTripActionBusy(null);
+    }
+  };
+
+  const handleCancelTrip = async (tripId: string) => {
+    setTripActionBusy('cancel');
+    setActiveTripError(null);
+    try {
+      const res = await api.cancelTrip(tripId);
+      setActiveTrip(null);
+      setConfirmNotice(
+        res.retainedInHistory
+          ? 'Trip cancelled (retained in opt-in history).'
+          : 'Trip cancelled and cleared.'
+      );
+      await Promise.all([hydrateTripHistory(), hydratePrivacySummary()]);
+    } catch (err) {
+      setActiveTripError(err instanceof Error ? err.message : 'Could not cancel trip.');
+    } finally {
+      setTripActionBusy(null);
+    }
+  };
+
+  const handlePrivacyPurged = async () => {
+    clearDraftWorkspace();
+    await hydrateAllUserData();
+  };
+
+  const mapsMode = health?.mapsMode;
+  const llmMode = health?.llmMode;
+
+  const draftStopsWithCoords: MapMarkerPoint[] = stops
+    .filter((s): s is SelectedStop & { lat: number; lng: number } =>
+      typeof s.lat === 'number' && typeof s.lng === 'number'
+    )
+    .map((s) => ({ lat: s.lat, lng: s.lng, label: s.label }));
+
+  const draftDestWithCoords: MapMarkerPoint | null =
+    destination && typeof destination.lat === 'number' && typeof destination.lng === 'number'
+      ? { lat: destination.lat, lng: destination.lng, label: destination.label }
+      : null;
 
   return (
     <div className="app-shell">
       <header className="app-header">
         <div className="header-brand">
           <h1>Hariat Nav AI</h1>
-          <span className="subtitle">Milestone 1 · Manual Multi-Stop Navigation</span>
-          {providerBadgeMode ? (
-            <span
-              className={`badge ${providerBadgeMode === 'live' ? 'badge-live' : 'badge-fixture'}`}
-              title={`Maps provider: ${providerBadgeMode}`}
-            >
-              {providerBadgeMode.toUpperCase()}
-            </span>
-          ) : healthError ? (
-            <span className="badge badge-danger" title={healthError}>
-              SERVER OFFLINE
-            </span>
-          ) : (
-            <span className="badge badge-unknown">CHECKING...</span>
-          )}
+          <div className="badge-row">
+            {mapsMode ? (
+              <span
+                className={`badge ${providerBadgeClass(mapsMode)}`}
+                title={`Maps provider mode: ${mapsMode}`}
+              >
+                MAPS: {mapsMode.toUpperCase()}
+              </span>
+            ) : healthError ? (
+              <span className="badge badge-danger" title={healthError}>
+                SERVER OFFLINE
+              </span>
+            ) : (
+              <span className="badge badge-unknown">CHECKING...</span>
+            )}
+            {llmMode && (
+              <span
+                className={`badge ${providerBadgeClass(llmMode)}`}
+                title={`LLM provider mode: ${llmMode}`}
+              >
+                LLM: {llmMode.toUpperCase()}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="header-auth">
@@ -564,11 +895,11 @@ export function App() {
           ) : user ? (
             <>
               <span className="user-pill">
-                Signed in as <strong>{user.displayName}</strong> ({user.username})
+                <strong>{user.displayName}</strong> ({user.username})
               </span>
               <button
                 type="button"
-                className={`btn btn-sm ${user.username === 'alice' ? 'btn-active-user' : 'btn-secondary'}`}
+                className={`btn btn-xs ${user.username === 'alice' ? 'btn-active-user' : 'btn-secondary'}`}
                 disabled={authBusy}
                 onClick={() => handleDemoLogin('alice')}
               >
@@ -576,7 +907,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                className={`btn btn-sm ${user.username === 'bob' ? 'btn-active-user' : 'btn-secondary'}`}
+                className={`btn btn-xs ${user.username === 'bob' ? 'btn-active-user' : 'btn-secondary'}`}
                 disabled={authBusy}
                 onClick={() => handleDemoLogin('bob')}
               >
@@ -584,7 +915,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-xs btn-ghost"
                 disabled={authBusy}
                 onClick={handleLogout}
               >
@@ -593,10 +924,10 @@ export function App() {
             </>
           ) : (
             <>
-              <span className="muted small">Demo accounts:</span>
+              <span className="muted small">Demo:</span>
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="btn btn-xs btn-primary"
                 disabled={authBusy}
                 onClick={() => handleDemoLogin('alice')}
               >
@@ -604,7 +935,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-secondary"
+                className="btn btn-xs btn-secondary"
                 disabled={authBusy}
                 onClick={() => handleDemoLogin('bob')}
               >
@@ -619,18 +950,18 @@ export function App() {
         <aside className="controls-column">
           {authError && <div className="alert alert-danger">{authError}</div>}
           {healthError && <div className="alert alert-danger">{healthError}</div>}
-          {confirmNotice && <div className="alert alert-success">{confirmNotice}</div>}
 
           {!authLoading && !user ? (
             <section className="card">
               <h2>Sign in to Plan a Route</h2>
-              <p className="muted">
-                Choose a demo account in the header (Alice or Bob) to start planning multi-stop routes with browser GPS or manual origin lookup.
+              <p className="muted small">
+                Choose a demo account (Alice or Bob) to plan multi-stop routes with AI orchestration,
+                manual fallback, explicit preferences, and privacy controls.
               </p>
               <div className="button-row">
                 <button
                   type="button"
-                  className="btn btn-primary"
+                  className="btn btn-primary btn-sm"
                   disabled={authBusy}
                   onClick={() => handleDemoLogin('alice')}
                 >
@@ -638,7 +969,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   disabled={authBusy}
                   onClick={() => handleDemoLogin('bob')}
                 >
@@ -648,561 +979,698 @@ export function App() {
             </section>
           ) : (
             <>
-              {/* 1. Origin Panel */}
-              <section className="card">
-                <div className="section-header">
-                  <h2>1. Origin</h2>
-                  <div className="button-row">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={handleUseBrowserGps}
-                      disabled={gpsBusy || !user}
-                    >
-                      {gpsBusy ? 'Locating...' : 'Use Browser GPS'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        setShowManualOrigin((prev) => !prev);
-                        setTimeout(() => manualOriginInputRef.current?.focus(), 0);
-                      }}
-                      disabled={!user}
-                    >
-                      {showManualOrigin ? 'Hide Manual Search' : 'Manual Origin'}
-                    </button>
-                  </div>
-                </div>
+              {/* 3-Tab Navigation */}
+              <nav className="tab-bar" role="tablist" aria-label="Navigation sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'plan'}
+                  className={`tab-btn ${activeTab === 'plan' ? 'tab-btn-active' : ''}`}
+                  onClick={() => setActiveTab('plan')}
+                >
+                  Plan
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'history'}
+                  className={`tab-btn ${activeTab === 'history' ? 'tab-btn-active' : ''}`}
+                  onClick={() => {
+                    setActiveTab('history');
+                    hydrateSavedAddresses();
+                    hydrateTripHistory();
+                  }}
+                >
+                  History &amp; Saved
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'preferences'}
+                  className={`tab-btn ${activeTab === 'preferences' ? 'tab-btn-active' : ''}`}
+                  onClick={() => {
+                    setActiveTab('preferences');
+                    hydratePreferences();
+                    hydratePrivacySummary();
+                  }}
+                >
+                  Prefs &amp; Privacy
+                </button>
+              </nav>
 
-                {gpsFallbackBanner && (
-                  <div className="alert alert-warn" role="status">
-                    <strong>GPS Fallback:</strong> {gpsFallbackBanner}
-                  </div>
-                )}
+              {confirmNotice && <div className="alert alert-success">{confirmNotice}</div>}
 
-                {origin ? (
-                  <div className="selected-place">
-                    <div>
-                      <div className="place-title">
-                        <span className="marker-pill marker-origin">O</span>
-                        <strong>{origin.label}</strong>
-                        <span className="badge badge-subtle">
-                          {origin.source === 'gps' ? 'Browser GPS' : 'Manual'}
-                        </span>
+              {activeTab === 'plan' && (
+                <>
+                  {/* Compact Origin Selector */}
+                  <section className="card">
+                    <div className="section-header">
+                      <h2>Origin</h2>
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          onClick={handleUseBrowserGps}
+                          disabled={gpsBusy || !user}
+                        >
+                          {gpsBusy ? 'Locating...' : 'Use Browser GPS'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => {
+                            setShowManualOrigin((prev) => !prev);
+                            setTimeout(() => manualOriginInputRef.current?.focus(), 0);
+                          }}
+                          disabled={!user}
+                        >
+                          {showManualOrigin ? 'Hide Search' : 'Manual Origin'}
+                        </button>
                       </div>
-                      {origin.formattedAddress && (
-                        <div className="muted small">{origin.formattedAddress}</div>
-                      )}
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs"
-                      onClick={() => {
-                        invalidatePreview();
-                        setOrigin(null);
-                      }}
-                    >
-                      Clear
-                    </button>
-                  </div>
-                ) : (
-                  <p className="muted small">
-                    No origin selected yet. Use Browser GPS or search manually.
-                  </p>
-                )}
 
-                {showManualOrigin && (
-                  <div className="subpanel">
-                    <form onSubmit={handleSearchOrigin} className="search-row">
-                      <input
-                        ref={manualOriginInputRef}
-                        type="text"
-                        className="input"
-                        value={originQuery}
-                        onChange={(e) => setOriginQuery(e.target.value)}
-                        placeholder="Search starting place (e.g., Memorial University, Water St)"
-                        aria-label="Manual origin search"
-                      />
-                      <button
-                        type="submit"
-                        className="btn btn-secondary btn-sm"
-                        disabled={originSearchBusy}
-                      >
-                        {originSearchBusy ? 'Searching...' : 'Search'}
-                      </button>
-                    </form>
-                    {originSearchError && <div className="field-error">{originSearchError}</div>}
-                    {originCandidates.length > 0 && (
-                      <ul className="candidate-list">
-                        {originCandidates.map((c) => (
-                          <li key={c.refId} className="candidate-item">
-                            <div className="candidate-info">
-                              <div className="candidate-name">{c.label}</div>
-                              <div className="muted small">{c.formattedAddress}</div>
-                            </div>
+                    {savedAddresses.length > 0 && (
+                      <div className="saved-quick-row">
+                        <span className="muted tiny">Saved:</span>
+                        <div className="chip-row">
+                          {savedAddresses.map((addr) => (
                             <button
+                              key={addr.id}
                               type="button"
-                              className="btn btn-primary btn-xs"
-                              onClick={() => handleSelectManualOrigin(c)}
+                              className="chip"
+                              disabled={savedOriginBusyId === addr.id}
+                              onClick={() => {
+                                void handleUseSavedAddressAsOrigin(addr, false).catch(() => {});
+                              }}
+                              title={addr.formattedAddress}
                             >
-                              Set Origin
+                              {savedOriginBusyId === addr.id ? 'Loading...' : addr.label}
                             </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </section>
-
-              {/* 2. Manual Multi-Stop Form */}
-              <section className="card">
-                <h2>2. Multi-Stop Route</h2>
-
-                {/* Destination (kind: 'geocode') */}
-                <div className="form-group">
-                  <label className="field-label" htmlFor="dest-search-input">
-                    Verified Destination
-                  </label>
-                  <form onSubmit={handleSearchDestination} className="search-row">
-                    <input
-                      id="dest-search-input"
-                      type="text"
-                      className="input"
-                      value={destQuery}
-                      onChange={(e) => setDestQuery(e.target.value)}
-                      placeholder="Search destination (e.g., Avalon Mall, Village Shopping Centre)"
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn-secondary btn-sm"
-                      disabled={destSearchBusy}
-                    >
-                      {destSearchBusy ? 'Searching...' : 'Find'}
-                    </button>
-                  </form>
-                  {destSearchError && <div className="field-error">{destSearchError}</div>}
-
-                  {destCandidates.length > 0 && (
-                    <ul className="candidate-list">
-                      {destCandidates.map((c) => {
-                        const acc = accessibilityMeta(c.accessibilityStatus);
-                        return (
-                          <li key={c.refId} className="candidate-item">
-                            <div className="candidate-info">
-                              <div className="candidate-name">
-                                {c.label}{' '}
-                                <span className={`badge ${acc.className}`}>
-                                  Access: {acc.label}
-                                </span>
-                              </div>
-                              <div className="muted small">{c.formattedAddress}</div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-xs"
-                              onClick={() => handleSelectDestination(c)}
-                            >
-                              Select
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-
-                  {destination && (
-                    <div className="selected-place">
-                      <div>
-                        <div className="place-title">
-                          <span className="marker-pill marker-dest">D</span>
-                          <strong>{destination.label}</strong>
-                          <span
-                            className={`badge ${accessibilityMeta(destination.accessibilityStatus).className}`}
-                          >
-                            Access: {accessibilityMeta(destination.accessibilityStatus).label}
-                          </span>
+                          ))}
                         </div>
-                        <div className="muted small">{destination.formattedAddress}</div>
                       </div>
+                    )}
+
+                    {gpsFallbackBanner && (
+                      <div className="alert alert-warn" role="status">
+                        <strong>GPS Fallback:</strong> {gpsFallbackBanner}
+                      </div>
+                    )}
+
+                    {origin ? (
+                      <div className="selected-place">
+                        <div className="min-w-0">
+                          <div className="place-title">
+                            <span className="marker-pill marker-origin">S</span>
+                            <strong>{origin.label}</strong>
+                            <span className="badge badge-subtle">
+                              {origin.source === 'gps'
+                                ? 'GPS'
+                                : origin.source === 'saved'
+                                  ? 'Saved'
+                                  : 'Manual'}
+                            </span>
+                          </div>
+                          {origin.formattedAddress && (
+                            <div className="muted tiny">{origin.formattedAddress}</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => {
+                            invalidatePreview();
+                            setOrigin(null);
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="muted tiny">
+                        Select Browser GPS, Manual Origin, or a saved address to begin.
+                      </p>
+                    )}
+
+                    {originSearchError && !showManualOrigin && (
+                      <div className="field-error">{originSearchError}</div>
+                    )}
+
+                    {showManualOrigin && (
+                      <div className="subpanel">
+                        <form onSubmit={handleSearchOrigin} className="search-row">
+                          <input
+                            ref={manualOriginInputRef}
+                            type="text"
+                            className="input"
+                            value={originQuery}
+                            onChange={(e) => setOriginQuery(e.target.value)}
+                            placeholder="Search starting place (e.g., Memorial University)"
+                            aria-label="Manual origin search"
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-secondary btn-xs"
+                            disabled={originSearchBusy}
+                          >
+                            {originSearchBusy ? '...' : 'Search'}
+                          </button>
+                        </form>
+                        {originSearchError && <div className="field-error">{originSearchError}</div>}
+                        {originCandidates.length > 0 && (
+                          <ul className="candidate-list">
+                            {originCandidates.map((c) => (
+                              <li key={c.refId} className="candidate-item">
+                                <div className="candidate-info">
+                                  <div className="candidate-name">{c.label}</div>
+                                  <div className="muted tiny">{c.formattedAddress}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-xs"
+                                  onClick={() => handleSelectManualOrigin(c)}
+                                >
+                                  Set
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Planner Mode Toggle + Active Planner Panel */}
+                  <section className="card">
+                    <div className="mode-toggle" role="group" aria-label="Planner mode">
                       <button
                         type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() => {
-                          invalidatePreview();
-                          setDestination(null);
-                        }}
+                        className={`mode-btn ${plannerMode === 'ai' ? 'mode-btn-active' : ''}`}
+                        onClick={() => setPlannerMode('ai')}
                       >
-                        Clear
+                        AI Assistant
+                      </button>
+                      <button
+                        type="button"
+                        className={`mode-btn ${plannerMode === 'manual' ? 'mode-btn-active' : ''}`}
+                        onClick={() => setPlannerMode('manual')}
+                      >
+                        Manual Multi-Stop
                       </button>
                     </div>
-                  )}
-                </div>
 
-                {/* Intermediate Stops (kind: 'search') */}
-                <div className="form-group">
-                  <label className="field-label" htmlFor="stop-search-input">
-                    Intermediate Stops ({stops.length}/{MAX_STOPS})
-                  </label>
-                  <form onSubmit={handleSearchStops} className="search-row">
-                    <input
-                      id="stop-search-input"
-                      type="text"
-                      className="input"
-                      value={stopQuery}
-                      onChange={(e) => setStopQuery(e.target.value)}
-                      placeholder="Add stop (e.g., coffee, gas, pharmacy)"
-                      disabled={stops.length >= MAX_STOPS}
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn-secondary btn-sm"
-                      disabled={stopSearchBusy || stops.length >= MAX_STOPS}
-                    >
-                      {stopSearchBusy ? 'Searching...' : 'Search Stops'}
-                    </button>
-                  </form>
-                  {stopSearchError && <div className="field-error">{stopSearchError}</div>}
+                    {plannerMode === 'ai' ? (
+                      <div className="planner-panel">
+                        <form onSubmit={handleAiPlanSubmit} className="form-group">
+                          <label className="field-label" htmlFor="ai-prompt-input">
+                            Where would you like to go?
+                          </label>
+                          <div className="chip-row">
+                            {AI_EXAMPLE_PROMPTS.map((example) => (
+                              <button
+                                key={example}
+                                type="button"
+                                className="chip"
+                                onClick={() => {
+                                  setAiPrompt(example);
+                                  setAiError(null);
+                                }}
+                              >
+                                {example}
+                              </button>
+                            ))}
+                          </div>
+                          <textarea
+                            id="ai-prompt-input"
+                            className="input textarea"
+                            rows={2}
+                            maxLength={500}
+                            value={aiPrompt}
+                            onChange={(e) => setAiPrompt(e.target.value)}
+                            placeholder="e.g., Avalon Mall with gas & coffee"
+                          />
 
-                  {stopCandidates.length > 0 && (
-                    <ul className="candidate-list">
-                      {stopCandidates.map((c) => {
-                        const acc = accessibilityMeta(c.accessibilityStatus);
-                        return (
-                          <li key={c.refId} className="candidate-item">
-                            <div className="candidate-info">
-                              <div className="candidate-name">
-                                {c.label}{' '}
-                                <span className={`badge ${acc.className}`}>
-                                  Access: {acc.label}
-                                </span>
-                              </div>
-                              <div className="muted small">{c.formattedAddress}</div>
+                          <div className="form-group">
+                            <label className="field-label" htmlFor="ai-deadline-input">
+                              Arrival Deadline (optional)
+                            </label>
+                            <div className="search-row">
+                              <input
+                                id="ai-deadline-input"
+                                type="datetime-local"
+                                className="input"
+                                value={deadlineLocal}
+                                onChange={(e) => {
+                                  invalidatePreview();
+                                  setDeadlineLocal(e.target.value);
+                                }}
+                              />
+                              {deadlineLocal && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-xs"
+                                  onClick={() => {
+                                    invalidatePreview();
+                                    setDeadlineLocal('');
+                                  }}
+                                >
+                                  Clear
+                                </button>
+                              )}
                             </div>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-xs"
-                              onClick={() => handleAddStop(c)}
-                            >
-                              + Add Stop
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
+                          </div>
 
-                  {stops.length > 0 && (
-                    <ol className="stops-list">
-                      {stops.map((stop, idx) => {
-                        const acc = accessibilityMeta(stop.accessibilityStatus);
-                        return (
-                          <li key={stop.refId} className="stop-card">
-                            <div className="stop-card-top">
-                              <div className="place-title">
-                                <span className="marker-pill marker-stop">{idx + 1}</span>
-                                <strong>{stop.label}</strong>
+                          {aiError && <div className="alert alert-danger">{aiError}</div>}
+
+                          <button
+                            type="submit"
+                            className="btn btn-primary btn-sm btn-full"
+                            disabled={!origin || !aiPrompt.trim() || aiBusy}
+                          >
+                            {aiBusy ? 'Planning with AI...' : 'Plan with AI'}
+                          </button>
+                        </form>
+
+                        {/* Clarifying Question Panel */}
+                        {aiClarification && (
+                          <div className="clarify-box" role="region" aria-label="AI Clarification">
+                            <div className="section-header">
+                              <span className="badge badge-warn">Clarification Needed</span>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => {
+                                  setAiClarification(null);
+                                  setAiReplyText('');
+                                }}
+                              >
+                                Reset
+                              </button>
+                            </div>
+                            <p className="clarify-question">{aiClarification.question}</p>
+
+                            {aiClarification.activePreferences.length > 0 && (
+                              <div className="pref-badges-row">
+                                <span className="muted tiny">Active prefs:</span>
+                                {aiClarification.activePreferences.map((pref) => (
+                                  <span key={pref.key} className="badge badge-pref">
+                                    {preferenceDisplayLabel(pref.key)}:{' '}
+                                    {formatPreferenceValue(pref.key, pref.value)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {aiClarification.candidateRefs.length > 0 && (
+                              <ul className="candidate-list">
+                                {aiClarification.candidateRefs.map((cand) => {
+                                  const acc = accessibilityMeta(cand.accessibilityStatus);
+                                  return (
+                                    <li key={cand.refId} className="candidate-item">
+                                      <div className="candidate-info">
+                                        <div className="candidate-name">
+                                          {cand.label}{' '}
+                                          <span className={`badge ${acc.className}`}>
+                                            Access: {acc.label}
+                                          </span>
+                                        </div>
+                                        <div className="muted tiny">{cand.formattedAddress}</div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-xs"
+                                        disabled={aiBusy}
+                                        onClick={() => handleAiSelectCandidate(cand)}
+                                      >
+                                        Choose
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+
+                            <form onSubmit={handleAiReplySubmit} className="search-row">
+                              <input
+                                type="text"
+                                className="input"
+                                value={aiReplyText}
+                                onChange={(e) => setAiReplyText(e.target.value)}
+                                placeholder="Or type a short reply..."
+                                aria-label="Clarification reply"
+                              />
+                              <button
+                                type="submit"
+                                className="btn btn-secondary btn-xs"
+                                disabled={!aiReplyText.trim() || aiBusy}
+                              >
+                                {aiBusy ? '...' : 'Reply'}
+                              </button>
+                            </form>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="planner-panel">
+                        {/* AI Fallback Banner (when 503 fallback_manual occurred) */}
+                        {aiFallback && (
+                          <div className="alert alert-warn" role="status">
+                            <div className="section-header">
+                              <strong>AI Planner Fallback ({aiFallback.code})</strong>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => setAiFallback(null)}
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                            <p className="small" style={{ margin: '0.2rem 0 0' }}>
+                              {aiFallback.message} Your selected origin is preserved below — you can
+                              finish planning manually.
+                            </p>
+                            {aiFallback.candidateRefs.length > 0 && (
+                              <div className="fallback-candidates">
+                                <div className="muted tiny" style={{ marginBottom: '0.25rem' }}>
+                                  Discovered verified places:
+                                </div>
+                                <ul className="candidate-list">
+                                  {aiFallback.candidateRefs.map((c) => {
+                                    const acc = accessibilityMeta(c.accessibilityStatus);
+                                    return (
+                                      <li key={c.refId} className="candidate-item">
+                                        <div className="candidate-info">
+                                          <div className="candidate-name">
+                                            {c.label}{' '}
+                                            <span className={`badge ${acc.className}`}>
+                                              Access: {acc.label}
+                                            </span>
+                                          </div>
+                                          <div className="muted tiny">{c.formattedAddress}</div>
+                                        </div>
+                                        <div className="button-row">
+                                          <button
+                                            type="button"
+                                            className="btn btn-primary btn-xs"
+                                            onClick={() => handleSelectDestination(c)}
+                                          >
+                                            Dest
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-xs"
+                                            onClick={() => handleAddStop(c)}
+                                          >
+                                            + Stop
+                                          </button>
+                                        </div>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Destination (kind: 'geocode') */}
+                        <div className="form-group">
+                          <label className="field-label" htmlFor="dest-search-input">
+                            Verified Destination
+                          </label>
+                          <form onSubmit={handleSearchDestination} className="search-row">
+                            <input
+                              id="dest-search-input"
+                              type="text"
+                              className="input"
+                              value={destQuery}
+                              onChange={(e) => setDestQuery(e.target.value)}
+                              placeholder="Search destination (e.g., Avalon Mall)"
+                            />
+                            <button
+                              type="submit"
+                              className="btn btn-secondary btn-xs"
+                              disabled={destSearchBusy}
+                            >
+                              {destSearchBusy ? '...' : 'Find'}
+                            </button>
+                          </form>
+                          {destSearchError && <div className="field-error">{destSearchError}</div>}
+
+                          {destCandidates.length > 0 && (
+                            <ul className="candidate-list">
+                              {destCandidates.map((c) => {
+                                const acc = accessibilityMeta(c.accessibilityStatus);
+                                return (
+                                  <li key={c.refId} className="candidate-item">
+                                    <div className="candidate-info">
+                                      <div className="candidate-name">
+                                        {c.label}{' '}
+                                        <span className={`badge ${acc.className}`}>
+                                          Access: {acc.label}
+                                        </span>
+                                      </div>
+                                      <div className="muted tiny">{c.formattedAddress}</div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-xs"
+                                      onClick={() => handleSelectDestination(c)}
+                                    >
+                                      Select
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+
+                          {destination && (
+                            <div className="selected-place">
+                              <div className="min-w-0">
+                                <div className="place-title">
+                                  <span className="marker-pill marker-dest">D</span>
+                                  <strong>{destination.label}</strong>
+                                  <span
+                                    className={`badge ${accessibilityMeta(destination.accessibilityStatus).className}`}
+                                  >
+                                    Access: {accessibilityMeta(destination.accessibilityStatus).label}
+                                  </span>
+                                </div>
+                                <div className="muted tiny">{destination.formattedAddress}</div>
                               </div>
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-xs"
-                                onClick={() => handleRemoveStop(stop.refId)}
+                                onClick={() => {
+                                  invalidatePreview();
+                                  setDestination(null);
+                                }}
                               >
-                                Remove
+                                Clear
                               </button>
                             </div>
-                            <div className="muted small">{stop.formattedAddress}</div>
-                            <div className="stop-card-meta">
-                              <span className={`badge ${acc.className}`}>
-                                Accessibility: {acc.label}
-                              </span>
-                              <label className="visit-input-label">
-                                Visit (min):
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={180}
-                                  value={stop.visitMinutes}
-                                  onChange={(e) => handleUpdateStopMinutes(stop.refId, e.target.value)}
-                                  className="input input-minutes"
-                                />
-                              </label>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  )}
-                </div>
+                          )}
+                        </div>
 
-                {/* Optional Arrival Deadline */}
-                <div className="form-group">
-                  <label className="field-label" htmlFor="deadline-input">
-                    Arrival Deadline (optional)
-                  </label>
-                  <div className="search-row">
-                    <input
-                      id="deadline-input"
-                      type="datetime-local"
-                      className="input"
-                      value={deadlineLocal}
-                      onChange={(e) => {
-                        invalidatePreview();
-                        setDeadlineLocal(e.target.value);
-                      }}
-                    />
-                    {deadlineLocal && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => {
-                          invalidatePreview();
-                          setDeadlineLocal('');
-                        }}
-                      >
-                        Clear
-                      </button>
+                        {/* Intermediate Stops (kind: 'search') */}
+                        <div className="form-group">
+                          <label className="field-label" htmlFor="stop-search-input">
+                            Intermediate Stops ({stops.length}/{MAX_STOPS})
+                          </label>
+                          <form onSubmit={handleSearchStops} className="search-row">
+                            <input
+                              id="stop-search-input"
+                              type="text"
+                              className="input"
+                              value={stopQuery}
+                              onChange={(e) => setStopQuery(e.target.value)}
+                              placeholder="Add stop (e.g., coffee, gas, pharmacy)"
+                              disabled={stops.length >= MAX_STOPS}
+                            />
+                            <button
+                              type="submit"
+                              className="btn btn-secondary btn-xs"
+                              disabled={stopSearchBusy || stops.length >= MAX_STOPS}
+                            >
+                              {stopSearchBusy ? '...' : 'Search'}
+                            </button>
+                          </form>
+                          {stopSearchError && <div className="field-error">{stopSearchError}</div>}
+
+                          {stopCandidates.length > 0 && (
+                            <ul className="candidate-list">
+                              {stopCandidates.map((c) => {
+                                const acc = accessibilityMeta(c.accessibilityStatus);
+                                return (
+                                  <li key={c.refId} className="candidate-item">
+                                    <div className="candidate-info">
+                                      <div className="candidate-name">
+                                        {c.label}{' '}
+                                        <span className={`badge ${acc.className}`}>
+                                          Access: {acc.label}
+                                        </span>
+                                      </div>
+                                      <div className="muted tiny">{c.formattedAddress}</div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary btn-xs"
+                                      onClick={() => handleAddStop(c)}
+                                    >
+                                      + Add
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+
+                          {stops.length > 0 && (
+                            <ol className="stops-list">
+                              {stops.map((stop, idx) => {
+                                const acc = accessibilityMeta(stop.accessibilityStatus);
+                                return (
+                                  <li key={stop.refId} className="stop-card">
+                                    <div className="stop-card-top">
+                                      <div className="place-title">
+                                        <span className="marker-pill marker-stop">{idx + 1}</span>
+                                        <strong>{stop.label}</strong>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn btn-ghost btn-xs"
+                                        onClick={() => handleRemoveStop(stop.refId)}
+                                      >
+                                        Remove
+                                      </button>
+                                    </div>
+                                    <div className="muted tiny">{stop.formattedAddress}</div>
+                                    <div className="stop-card-meta">
+                                      <span className={`badge ${acc.className}`}>
+                                        Access: {acc.label}
+                                      </span>
+                                      <label className="visit-input-label">
+                                        Visit (min):
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={180}
+                                          value={stop.visitMinutes}
+                                          onChange={(e) =>
+                                            handleUpdateStopMinutes(stop.refId, e.target.value)
+                                          }
+                                          className="input input-minutes"
+                                        />
+                                      </label>
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ol>
+                          )}
+                        </div>
+
+                        {/* Optional Arrival Deadline */}
+                        <div className="form-group">
+                          <label className="field-label" htmlFor="manual-deadline-input">
+                            Arrival Deadline (optional)
+                          </label>
+                          <div className="search-row">
+                            <input
+                              id="manual-deadline-input"
+                              type="datetime-local"
+                              className="input"
+                              value={deadlineLocal}
+                              onChange={(e) => {
+                                invalidatePreview();
+                                setDeadlineLocal(e.target.value);
+                              }}
+                            />
+                            {deadlineLocal && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => {
+                                  invalidatePreview();
+                                  setDeadlineLocal('');
+                                }}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {planError && <div className="alert alert-danger">{planError}</div>}
+
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm btn-full"
+                          onClick={handlePreviewRoute}
+                          disabled={!origin || !destination || planBusy}
+                        >
+                          {planBusy ? 'Calculating Route...' : 'Preview Route'}
+                        </button>
+                      </div>
                     )}
-                  </div>
-                </div>
+                  </section>
 
-                {planError && <div className="alert alert-danger">{planError}</div>}
-
-                <button
-                  type="button"
-                  className="btn btn-primary btn-full"
-                  onClick={handlePreviewRoute}
-                  disabled={!origin || !destination || planBusy}
-                >
-                  {planBusy ? 'Calculating Route...' : 'Preview Route'}
-                </button>
-              </section>
-
-              {/* 3. Route Preview Card */}
-              {planDraft && (
-                <section className="card card-highlight" aria-label="Route Preview">
-                  <div className="section-header">
-                    <h2>Route Preview</h2>
-                    <div className="badge-row">
-                      <span
-                        className={`badge ${
-                          planDraft.preview.providerMode === 'live'
-                            ? 'badge-live'
-                            : 'badge-fixture'
-                        }`}
-                      >
-                        {planDraft.preview.providerMode.toUpperCase()}
-                      </span>
-                      <span className="badge badge-subtle">v{planDraft.version}</span>
-                    </div>
-                  </div>
-
-                  <div className="metrics-grid">
-                    <div className="metric-box">
-                      <span className="metric-label">Total Distance</span>
-                      <strong className="metric-value">
-                        {formatDistanceKm(planDraft.preview.distanceM)}
-                      </strong>
-                    </div>
-                    <div className="metric-box">
-                      <span className="metric-label">Driving Time</span>
-                      <strong className="metric-value">
-                        {formatDuration(planDraft.preview.driveDurationS)}
-                      </strong>
-                    </div>
-                    <div className="metric-box">
-                      <span className="metric-label">Stop Visit Time</span>
-                      <strong className="metric-value">
-                        {formatDuration(planDraft.preview.visitDurationS)}
-                      </strong>
-                    </div>
-                    <div className="metric-box">
-                      <span className="metric-label">Local ETA</span>
-                      <strong className="metric-value">{planDraft.preview.etaLocal}</strong>
-                    </div>
-                  </div>
-
-                  {planDraft.preview.deadlineUtc && (
-                    <div className="deadline-row">
-                      <span
-                        className={`badge ${
-                          planDraft.preview.deadlineFeasible ? 'badge-accessible' : 'badge-danger'
-                        }`}
-                      >
-                        {planDraft.preview.deadlineFeasible
-                          ? 'On Time (Feasible)'
-                          : 'Misses Deadline'}
-                      </span>
-                      {planDraft.preview.slackMinutes !== null && (
-                        <span className="muted small">
-                          {planDraft.preview.slackMinutes >= 0
-                            ? `${planDraft.preview.slackMinutes} min buffer`
-                            : `${Math.abs(planDraft.preview.slackMinutes)} min late`}
-                        </span>
-                      )}
-                    </div>
+                  {/* Shared Route Preview Card */}
+                  {planDraft && (
+                    <RoutePreviewCard
+                      planDraft={planDraft}
+                      historyOptIn={historyOptIn}
+                      onHistoryOptInChange={setHistoryOptIn}
+                      confirmBusy={confirmBusy}
+                      confirmError={confirmError}
+                      onConfirm={handleConfirmTrip}
+                      onCancel={invalidatePreview}
+                    />
                   )}
 
-                  {/* Per-leg breakdown */}
-                  <div className="legs-section">
-                    <h3>Per-Leg Breakdown</h3>
-                    <ol className="legs-list">
-                      {planDraft.preview.legs.map((leg, index) => {
-                        const waypointLabels = [
-                          planDraft.preview.origin.label,
-                          ...planDraft.preview.stops.map((s) => s.label),
-                          planDraft.preview.destination.label,
-                        ];
-                        const fromLabel = waypointLabels[index] || `Point ${index + 1}`;
-                        const toLabel = waypointLabels[index + 1] || `Point ${index + 2}`;
-                        return (
-                          <li key={index} className="leg-item">
-                            <span className="leg-route">
-                              {fromLabel} → {toLabel}
-                            </span>
-                            <span className="leg-stats">
-                              {formatDistanceKm(leg.distanceM)} · {formatDuration(leg.durationS)}
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  </div>
-
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={historyOptIn}
-                      onChange={(e) => setHistoryOptIn(e.target.checked)}
-                    />
-                    <span>Save trip to history (opt-in)</span>
-                  </label>
-
-                  {confirmError && <div className="alert alert-danger">{confirmError}</div>}
-
-                  <div className="button-row">
-                    <button
-                      type="button"
-                      className="btn btn-success"
-                      onClick={handleConfirmTrip}
-                      disabled={confirmBusy}
-                    >
-                      {confirmBusy ? 'Confirming...' : 'Confirm Trip'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={handleCancelPreview}
-                      disabled={confirmBusy}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </section>
+                  {/* Active Trip Card */}
+                  <ActiveTripCard
+                    activeTrip={activeTrip}
+                    loading={activeTripLoading}
+                    error={activeTripError}
+                    busyStopId={busyStopId}
+                    tripActionBusy={tripActionBusy}
+                    onCompleteStop={handleCompleteStop}
+                    onCompleteTrip={handleCompleteTrip}
+                    onCancelTrip={handleCancelTrip}
+                  />
+                </>
               )}
 
-              {/* 4. Active Trip Panel */}
-              <section className="card">
-                <div className="section-header">
-                  <h2>Active Trip</h2>
-                  {activeTrip && (
-                    <span
-                      className={`badge ${
-                        activeTrip.providerMode === 'live' ? 'badge-live' : 'badge-fixture'
-                      }`}
-                    >
-                      {activeTrip.providerMode.toUpperCase()}
-                    </span>
-                  )}
-                </div>
+              {activeTab === 'history' && (
+                <HistorySavedTab
+                  savedAddresses={savedAddresses}
+                  savedLoading={savedAddressesLoading}
+                  tripHistory={tripHistory}
+                  historyLoading={historyLoading}
+                  onUseSavedAsOrigin={(addr) => handleUseSavedAddressAsOrigin(addr, true)}
+                  onSavedAddressesChanged={async () => {
+                    await Promise.all([hydrateSavedAddresses(), hydratePrivacySummary()]);
+                  }}
+                  onTripHistoryChanged={async () => {
+                    await Promise.all([hydrateTripHistory(), hydratePrivacySummary()]);
+                  }}
+                />
+              )}
 
-                {activeTripLoading ? (
-                  <p className="muted small">Loading active trip...</p>
-                ) : activeTripError ? (
-                  <div className="alert alert-danger">{activeTripError}</div>
-                ) : !activeTrip ? (
-                  <p className="muted small">
-                    No active trip yet. Preview and confirm a route above to start navigating.
-                  </p>
-                ) : (
-                  <div className="active-trip-body">
-                    <div className="metrics-grid">
-                      <div className="metric-box">
-                        <span className="metric-label">Distance</span>
-                        <strong className="metric-value">
-                          {formatDistanceKm(activeTrip.distanceM)}
-                        </strong>
-                      </div>
-                      <div className="metric-box">
-                        <span className="metric-label">Drive / Visit</span>
-                        <strong className="metric-value">
-                          {formatDuration(activeTrip.driveDurationS)} /{' '}
-                          {formatDuration(activeTrip.visitDurationS)}
-                        </strong>
-                      </div>
-                      <div className="metric-box">
-                        <span className="metric-label">Local ETA</span>
-                        <strong className="metric-value">{activeTrip.etaLocal}</strong>
-                      </div>
-                      <div className="metric-box">
-                        <span className="metric-label">History</span>
-                        <strong className="metric-value">
-                          {activeTrip.historyOptIn ? 'Opted in' : 'Not saved'}
-                        </strong>
-                      </div>
-                    </div>
-
-                    {activeTrip.deadlineUtc && (
-                      <div className="deadline-row">
-                        <span
-                          className={`badge ${
-                            activeTrip.deadlineFeasible ? 'badge-accessible' : 'badge-danger'
-                          }`}
-                        >
-                          {activeTrip.deadlineFeasible
-                            ? 'On Time (Feasible)'
-                            : 'Misses Deadline'}
-                        </span>
-                        {activeTrip.slackMinutes !== null && (
-                          <span className="muted small">
-                            {activeTrip.slackMinutes >= 0
-                              ? `${activeTrip.slackMinutes} min buffer`
-                              : `${Math.abs(activeTrip.slackMinutes)} min late`}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <ul className="active-waypoints">
-                      <li>
-                        <span className="marker-pill marker-origin">O</span>
-                        <span>{activeTrip.origin.label}</span>
-                      </li>
-                      {activeTrip.stops.map((stop) => {
-                        const acc = accessibilityMeta(stop.accessibility_status);
-                        return (
-                          <li key={stop.id}>
-                            <span className="marker-pill marker-stop">{stop.position}</span>
-                            <div className="active-stop-text">
-                              <span>
-                                {stop.label} ({stop.visit_minutes} min)
-                              </span>
-                              <span className={`badge ${acc.className}`}>
-                                Access: {acc.label}
-                              </span>
-                            </div>
-                          </li>
-                        );
-                      })}
-                      <li>
-                        <span className="marker-pill marker-dest">D</span>
-                        <span>{activeTrip.destination.label}</span>
-                      </li>
-                    </ul>
-                  </div>
-                )}
-              </section>
+              {activeTab === 'preferences' && (
+                <PreferencesPrivacyTab
+                  preferences={preferences}
+                  preferencesLoading={preferencesLoading}
+                  privacySummary={privacySummary}
+                  privacyLoading={privacyLoading}
+                  onPreferencesChanged={async () => {
+                    await Promise.all([hydratePreferences(), hydratePrivacySummary()]);
+                  }}
+                  onPrivacyDataPurged={handlePrivacyPurged}
+                />
+              )}
             </>
           )}
         </aside>
@@ -1212,16 +1680,13 @@ export function App() {
             preview={planDraft?.preview ?? null}
             activeTrip={activeTrip}
             draftOrigin={origin ? { lat: origin.lat, lng: origin.lng, label: origin.label } : null}
-            draftStops={stops.map((s) => ({ lat: s.lat, lng: s.lng, label: s.label }))}
-            draftDestination={
-              destination
-                ? { lat: destination.lat, lng: destination.lng, label: destination.label }
-                : null
-            }
+            draftStops={draftStopsWithCoords}
+            draftDestination={draftDestWithCoords}
           />
         </section>
       </main>
     </div>
   );
 }
+
 export default App;

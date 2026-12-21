@@ -7,6 +7,9 @@ import { query } from './db.js';
 import { csrfOriginCheck } from './auth/session.js';
 import { authRouter } from './routes/auth.js';
 import { placesRouter } from './routes/places.js';
+import { preferencesRouter } from './routes/preferences.js';
+import { privacyRouter } from './routes/privacy.js';
+import { savedAddressesRouter } from './routes/savedAddresses.js';
 import { tripsRouter } from './routes/trips.js';
 
 export function createApp() {
@@ -43,6 +46,9 @@ export function createApp() {
 
   app.use('/api/auth', authRouter);
   app.use('/api/places', placesRouter);
+  app.use('/api/preferences', preferencesRouter);
+  app.use('/api/saved-addresses', savedAddressesRouter);
+  app.use('/api/privacy', privacyRouter);
   app.use('/api/trips', tripsRouter);
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
