@@ -116,13 +116,17 @@ flowchart TD
   - **Token Usage**: **1,975** input tokens, **329** output tokens.
   - **Estimated Cost**: **$0.000362 USD** (computed server-side via `(inputTokens * 0.1 + outputTokens * 0.5) / 1_000_000`).
 
-## Extensions Status
+## Deferred Capabilities (B–J) Integration Design
 
-| Area | Status | Notes |
+Baseline (manual route form, active trip tracking, timezone-aware ETA), **Capability A** (AI multi-stop tool orchestration), and **Capability D** (explicit memory & privacy controls) are implemented in v1. The table below maps capabilities **B–J** to their current status and where each plugs into the existing Express + PostgreSQL + AI orchestrator pipeline.
+
+| Capability | Current Status | Where It Connects (Express + PostgreSQL + AI Orchestrator) |
 |---|---|---|
-| **Baseline + Manual Route Form** | Built | Always-available manual planning, stop completion, timezone-aware ETA. |
-| **A · AI Tool Orchestration** | Built | 5 strict tools, clarification turns, versioned drafts, manual fallback. |
-| **D · Explicit Memory & Privacy** | Built | Consent-gated preferences, TTL saved addresses, opt-in history, full purge. |
-| **I · Evaluation Telemetry** | Built | Anonymized `evaluation_events` recording latency, outcome, tokens, and cost; 15-case Vitest regression suite. |
-| **J · Security Hardening** | Built | CSRF origin guard, per-user ownership checks, `<untrusted_place_data>` wrapping, prompt-injection regression test (TC-09). |
-| **B, C, E, F, G, H** (Hard constraint scoring, voice, ML ETA, disruptions, sign images, local RAG) | Design only | Out of scope for prototype; all would plug behind the same server-owned draft/confirmation contract. |
+| **B · Hard Constraint Scoring & Stop Ordering** | `design-only` *(v1 has basic deadline slack & `avoidTolls` hint)* | Deterministic scorer module (`server/src/services/constraints.ts`) invoked by `compute_verified_route` in `server/src/ai/tools.ts` and `POST /api/trips/plan` to evaluate opening hours, strict accessibility/toll rules, and stop ordering before writing `trip_drafts`. |
+| **C · Voice Input & Hands-Free Mode** | `design-only` | Client speech-to-text / text-to-speech layer in `client/src/` submitting transcripts to `POST /api/trips/plan` and speaking returned `question`/`summary` text; trip activation still routes through `POST /api/trips/confirm` with `Idempotency-Key`. |
+| **E · Live Traffic & Learned ETA** | `design-only` *(fixture mode simulates Haversine times; live v1 uses `TRAFFIC_UNAWARE`)* | `LiveGoogleMapsProvider` (`server/src/maps/liveGoogleProvider.ts`) enables traffic-aware Routes v2 fields, and `server/src/services/eta.ts` optionally applies anonymized calibration offsets stored in PostgreSQL without giving the LLM ETA math. |
+| **F · Live Disruptions & Rerouting** | `design-only` *(transient Maps retry is simulated in fixture mode)* | New server-side disruption adapter (`server/src/maps/`) polled by an active-trip status endpoint (`GET /api/trips/active` or `/api/trips/:id/reroute`) that writes a new versioned `trip_drafts` proposal requiring explicit user confirmation before updating `trips`. |
+| **G · Visual Sign & Accessibility Image Understanding** | `design-only` | Authenticated upload route (`POST /api/places/sign-check`) with strict size/MIME limits calling a server-side vision adapter that returns Zod-validated constraints wrapped as `<untrusted_place_data>` for `server/src/ai/orchestrator.ts`. |
+| **H · Local Knowledge & Transit RAG** | `design-only` | Read-only `search_local_notes` tool added to `server/src/ai/tools.ts`, querying a PostgreSQL full-text/`pgvector` table under `hariat_app` and wrapping snippets in `<untrusted_place_data>` before returning them to the orchestrator. |
+| **I · Evaluation Harness & Telemetry** | `partial` *(core `evaluation_events` + 15-test suite implemented; offline benchmark runner deferred)* | `server/src/ai/orchestrator.ts` already logs anonymized latency, outcome, tokens, and cost to PostgreSQL `evaluation_events`, paired with `server/tests/regression.test.ts`; v2+ adds an offline CLI runner comparing prompt versions (`PROMPT_VERSION`) against golden fixtures. |
+| **J · Security & Hardening** | `implemented` *(core auth, CSRF, isolation, tool allowlist, prompt-injection defense; v2+ ops hardening deferred)* | Enforced across Express middleware (`server/src/app.ts`, `server/src/auth/session.ts`), strict Zod/JSON tool schemas (`server/src/ai/tools.ts`), `<untrusted_place_data>` wrapping, and least-privilege `hariat_app` SQL scoping; v2+ swaps in-memory rate limits for Redis and adds a scheduled `expires_at <= NOW()` SQL sweeper. |
