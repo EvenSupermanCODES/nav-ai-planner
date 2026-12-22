@@ -229,6 +229,18 @@ export interface ActiveTripStop {
   completed_at: string | null;
 }
 
+export interface EtaSummary {
+  driveDurationS: number;
+  visitDurationS: number;
+  totalDurationS: number;
+  etaUtc: string;
+  etaLocal: string;
+  timezone: string;
+  deadlineUtc: string | null;
+  deadlineFeasible: boolean | null;
+  slackMinutes: number | null;
+}
+
 export interface ActiveTrip {
   id: string;
   version: number;
@@ -240,6 +252,7 @@ export interface ActiveTrip {
   encodedPolyline: string | null;
   providerMode: ProviderMode;
   historyOptIn: boolean;
+  etaSummary?: EtaSummary;
   driveDurationS: number;
   visitDurationS: number;
   totalDurationS: number;
@@ -250,6 +263,28 @@ export interface ActiveTrip {
   deadlineFeasible: boolean | null;
   slackMinutes: number | null;
 }
+
+export interface TripLocationRequest {
+  lat: number;
+  lng: number;
+  accuracyM: number;
+  simulated?: boolean;
+}
+
+export type TripLocationResponse =
+  | {
+      status: 'on_route';
+      offRoute: false;
+      distanceFromRouteM: number;
+      trip: ActiveTrip;
+    }
+  | {
+      status: 'rerouted';
+      offRoute: true;
+      distanceFromRouteM: number;
+      simulated: boolean;
+      trip: ActiveTrip;
+    };
 
 export interface ActiveTripResponse {
   trip: ActiveTrip | null;
@@ -548,6 +583,19 @@ export const api = {
     );
   },
 
+  postTripLocation(
+    tripId: string,
+    payload: TripLocationRequest
+  ): Promise<TripLocationResponse> {
+    return apiFetch<TripLocationResponse>(
+      `/api/trips/${encodeURIComponent(tripId)}/location`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   completeTrip(tripId: string): Promise<TripFinishResponse> {
     return apiFetch<TripFinishResponse>(`/api/trips/${encodeURIComponent(tripId)}/complete`, {
       method: 'POST',
@@ -646,3 +694,10 @@ export const api = {
     });
   },
 };
+
+export function postTripLocation(
+  tripId: string,
+  payload: TripLocationRequest
+): Promise<TripLocationResponse> {
+  return api.postTripLocation(tripId, payload);
+}

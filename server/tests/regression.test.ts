@@ -758,4 +758,112 @@ describe('Hariat Navigation AI — Server Regression Suite (Fixture + PostgreSQL
     );
     expect(evalAfterRes.rows[0].count).toBeGreaterThanOrEqual(evalCountBefore);
   });
+
+  it('TC-16 (Active Trip — Live GPS Noise Rejection & Off-Route Recalculation): rejects coarse GPS (422) and reroutes on off-route GPS with updated ETA without storing raw GPS', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    const stopResolve = await alice.post('/api/places/resolve').send({
+      query: 'Esso Gas Station',
+      kind: 'search',
+    });
+    expect(stopResolve.status).toBe(200);
+    const stopRef = stopResolve.body.candidates[0].refId as string;
+
+    const destResolve = await alice.post('/api/places/resolve').send({
+      query: 'Avalon Mall',
+      kind: 'geocode',
+    });
+    expect(destResolve.status).toBe(200);
+    const destRef = destResolve.body.candidates[0].refId as string;
+
+    const planRes = await alice.post('/api/trips/plan').send({
+      mode: 'manual',
+      originRef,
+      stops: [{ refId: stopRef, visitMinutes: 10 }],
+      destinationRef: destRef,
+      timezone: 'America/St_Johns',
+    });
+    expect(planRes.status).toBe(200);
+
+    const confirmRes = await alice
+      .post('/api/trips/confirm')
+      .set('Idempotency-Key', 'tc16-active-trip-0001')
+      .send({
+        draft: planRes.body.draft,
+        version: planRes.body.version,
+        confirmed: true,
+        historyOptIn: false,
+      });
+    expect(confirmRes.status).toBe(201);
+    const tripId = confirmRes.body.id as string;
+    const originalPolyline = confirmRes.body.preview.encodedPolyline as string;
+
+    // 1. Coarse GPS (>150m) must be rejected with 422.
+    const coarseRes = await alice.post(`/api/trips/${tripId}/location`).send({
+      lat: MUN_COORDS.lat,
+      lng: MUN_COORDS.lng,
+      accuracyM: 250,
+    });
+    expect(coarseRes.status).toBe(422);
+    expect(coarseRes.body.error).toBe('GPS accuracy too low (>150m)');
+
+    // 2. Cross-user update must be rejected with 404.
+    const bobRes = await bob.post(`/api/trips/${tripId}/location`).send({
+      lat: MUN_COORDS.lat + 0.003,
+      lng: MUN_COORDS.lng,
+      accuracyM: 15,
+      simulated: true,
+    });
+    expect(bobRes.status).toBe(404);
+
+    // 3. On-route GPS (<=75m) returns on_route without mutating trip version.
+    const onRouteRes = await alice.post(`/api/trips/${tripId}/location`).send({
+      lat: MUN_COORDS.lat,
+      lng: MUN_COORDS.lng,
+      accuracyM: 15,
+    });
+    expect(onRouteRes.status).toBe(200);
+    expect(onRouteRes.body.status).toBe('on_route');
+    expect(onRouteRes.body.offRoute).toBe(false);
+    expect(onRouteRes.body.distanceFromRouteM).toBeLessThanOrEqual(75);
+    expect(onRouteRes.body.trip.version).toBe(1);
+
+    // 4. Off-route GPS (offset ~0.003 deg / ~334m) triggers route + ETA recalculation.
+    const offRouteLat = MUN_COORDS.lat + 0.003;
+    const offRouteLng = MUN_COORDS.lng;
+    const rerouteRes = await alice.post(`/api/trips/${tripId}/location`).send({
+      lat: offRouteLat,
+      lng: offRouteLng,
+      accuracyM: 15,
+      simulated: true,
+    });
+    expect(rerouteRes.status).toBe(200);
+    expect(rerouteRes.body.status).toBe('rerouted');
+    expect(rerouteRes.body.offRoute).toBe(true);
+    expect(rerouteRes.body.simulated).toBe(true);
+    expect(rerouteRes.body.distanceFromRouteM).toBeGreaterThan(75);
+
+    const updatedTrip = rerouteRes.body.trip;
+    expect(updatedTrip.version).toBe(2);
+    expect(updatedTrip.encodedPolyline).toBeTruthy();
+    expect(updatedTrip.encodedPolyline).not.toBe(originalPolyline);
+    expect(updatedTrip.etaSummary).toBeDefined();
+    expect(updatedTrip.etaSummary.driveDurationS).toBeGreaterThan(0);
+    expect(updatedTrip.etaSummary.visitDurationS).toBe(600);
+    expect(updatedTrip.etaSummary.totalDurationS).toBe(
+      updatedTrip.etaSummary.driveDurationS + updatedTrip.etaSummary.visitDurationS
+    );
+    expect(typeof updatedTrip.etaSummary.etaUtc).toBe('string');
+    expect(typeof updatedTrip.etaSummary.etaLocal).toBe('string');
+    expect(updatedTrip.etaSummary.etaLocal.length).toBeGreaterThan(0);
+    expect(updatedTrip.etaSummary.timezone).toBe('America/St_Johns');
+
+    // Data minimization: raw live GPS must not overwrite stored trip origin coordinates.
+    const storedTrip = await query<{ origin_lat: number; origin_lng: number }>(
+      'SELECT origin_lat, origin_lng FROM trips WHERE id = $1',
+      [tripId]
+    );
+    expect(storedTrip.rows[0].origin_lat).toBeCloseTo(MUN_COORDS.lat, 4);
+    expect(storedTrip.rows[0].origin_lng).toBeCloseTo(MUN_COORDS.lng, 4);
+  });
 });

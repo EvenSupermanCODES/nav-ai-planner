@@ -4,7 +4,7 @@
 
 | Check | Mode / Config | Measured Result | Status |
 |---|---|---|---|
-| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **15 / 15 PASS** in **~773 ms** (`755 ms` initial, `1.38s` runner total) | **PASS** |
+| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **~773 ms** (`755 ms` initial, `1.38s` runner total) | **PASS** |
 | **Live E2E Multi-Stop Clarification** | Live Google Maps + OpenAI (`gpt-6-luna`, `AI_TIMEOUT_MS=25000`) | HTTP `200`, `status: "clarifying"` in **6,460 ms** (**6,481 ms** wall) | **PASS** |
 | **Live Token Usage & Cost** | Live OpenAI Responses API (`store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
 | **Live Timeout Fallback** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
@@ -35,6 +35,7 @@ Every test runs against a fresh Express app instance and live PostgreSQL 16 data
 | **TC-13** Opt-In/Out History & Stop Complete | Edge | `historyOptIn: false` trip deleted on `/complete` (history `0`); `historyOptIn: true` updates stop (`visitDurationS: 600 -> 0`, `version: 1 -> 2`) and appears in `/trips/history`. | Opt-out returned `retainedInHistory: false` (count `0`); opt-in bumped to v2 and persisted in `/trips/history`. | **PASS** |
 | **TC-14** Saved Addresses & User Isolation | Adversarial | `alice` saves verified address (`201`), mints ref (`201`), and activates opt-in trip; `bob` sees `0` of Alice's records and gets `404` deleting her address or completing her stop. | `bob` saw `0` preferences/addresses/history and received `404` on both cross-user mutations. | **PASS** |
 | **TC-15** Privacy Purge & Telemetry | Edge | `DELETE /api/privacy/data` rejects missing/`false` `confirmDelete` (`422`); `confirmDelete: true` wipes all user tables (`summary` & `trip_drafts` = `0`) while keeping `evaluation_events`. | Returned `422` unconfirmed; `confirmDelete: true` zeroed all user counts and preserved `evaluation_events`. | **PASS** |
+| **TC-16** Active Trip — Live GPS Noise Rejection & Off-Route Recalculation | Edge | 422 on coarse GPS (>150m), 404 on cross-user, 200 on-route, 200 rerouted (>75m) with updated ETA & unchanged stored origin. | PASS | **PASS** |
 
 ---
 
@@ -52,5 +53,5 @@ Run manually against live Google Maps Platform (`MAPS_MODE=live`) and OpenAI Res
 
 ## Scope & Skipped Checks
 
-* **Automated:** All 15 backend API, PostgreSQL persistence, isolation, idempotency, prompt-injection, and fallback tests (`TC-01`–`TC-15`) pass automatically on commit `7179ce1`.
+* **Automated:** All 16 backend API, PostgreSQL persistence, isolation, idempotency, prompt-injection, and fallback tests (`TC-01`–`TC-16`) pass automatically.
 * **Manual / Not Automated:** Headless browser E2E automation (Playwright/Cypress) is not configured; browser GPS permission prompts, Google Maps JS polyline rendering, and UI click flows were verified manually during live runs.

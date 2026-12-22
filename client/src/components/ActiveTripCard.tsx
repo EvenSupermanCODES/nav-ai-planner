@@ -1,4 +1,4 @@
-import type { ActiveTrip } from '../api';
+import type { ActiveTrip, TripLocationRequest } from '../api';
 import {
   accessibilityMeta,
   formatDistanceKm,
@@ -12,7 +12,10 @@ interface ActiveTripCardProps {
   error: string | null;
   busyStopId: string | null;
   tripActionBusy: 'complete' | 'cancel' | null;
+  locationBusy: boolean;
+  locationNotice: string | null;
   onCompleteStop: (tripId: string, stopId: string) => void;
+  onSimulateOffRoute: (tripId: string, payload: TripLocationRequest) => void;
   onCompleteTrip: (tripId: string) => void;
   onCancelTrip: (tripId: string) => void;
 }
@@ -23,7 +26,10 @@ export function ActiveTripCard({
   error,
   busyStopId,
   tripActionBusy,
+  locationBusy,
+  locationNotice,
   onCompleteStop,
+  onSimulateOffRoute,
   onCompleteTrip,
   onCancelTrip,
 }: ActiveTripCardProps) {
@@ -51,6 +57,12 @@ export function ActiveTripCard({
         </p>
       ) : (
         <div className="active-trip-body">
+          {locationNotice && (
+            <div className="alert alert-warn" role="status">
+              {locationNotice}
+            </div>
+          )}
+
           <div className="metrics-grid">
             <div className="metric-box">
               <span className="metric-label">Distance</span>
@@ -123,7 +135,7 @@ export function ActiveTripCard({
                       <button
                         type="button"
                         className="btn btn-secondary btn-xs"
-                        disabled={isStopBusy || tripActionBusy !== null}
+                        disabled={isStopBusy || tripActionBusy !== null || locationBusy}
                         onClick={() => onCompleteStop(activeTrip.id, stop.id)}
                       >
                         {isStopBusy ? 'Saving...' : 'Mark Done'}
@@ -144,8 +156,28 @@ export function ActiveTripCard({
           <div className="button-row">
             <button
               type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={locationBusy || tripActionBusy !== null || busyStopId !== null}
+              onClick={() => {
+                const simulatedLat = Math.min(
+                  89.999,
+                  Number((activeTrip.origin.lat + 0.003).toFixed(6))
+                );
+                const simulatedLng = Number(activeTrip.origin.lng.toFixed(6));
+                onSimulateOffRoute(activeTrip.id, {
+                  lat: simulatedLat,
+                  lng: simulatedLng,
+                  accuracyM: 12,
+                  simulated: true,
+                });
+              }}
+            >
+              {locationBusy ? 'Recalculating...' : 'Simulate Off-Route GPS (Demo)'}
+            </button>
+            <button
+              type="button"
               className="btn btn-success btn-sm"
-              disabled={tripActionBusy !== null || busyStopId !== null}
+              disabled={tripActionBusy !== null || busyStopId !== null || locationBusy}
               onClick={() => onCompleteTrip(activeTrip.id)}
             >
               {tripActionBusy === 'complete' ? 'Completing...' : 'Complete Trip'}
@@ -153,7 +185,7 @@ export function ActiveTripCard({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={tripActionBusy !== null || busyStopId !== null}
+              disabled={tripActionBusy !== null || busyStopId !== null || locationBusy}
               onClick={() => onCancelTrip(activeTrip.id)}
             >
               {tripActionBusy === 'cancel' ? 'Cancelling...' : 'Cancel Trip'}

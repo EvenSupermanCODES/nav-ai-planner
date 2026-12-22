@@ -14,6 +14,12 @@ import { fixtureMapsProvider, getMapsProvider, withSingleTransientRetry } from '
 import { MapsError } from '../maps/types.js';
 import { computeEtaSummary, normalizeTimezone } from '../services/eta.js';
 import { getOwnedPlaceRefs } from '../services/placeRefs.js';
+import {
+  computeDistanceFromRouteM,
+  MAX_GPS_ACCURACY_M,
+  OFF_ROUTE_THRESHOLD_M,
+  type LatLng,
+} from '../services/routeGeometry.js';
 
 export const tripsRouter = Router();
 tripsRouter.use(requireAuth);
@@ -51,6 +57,13 @@ const confirmSchema = z.object({
   version: z.number().int().min(1),
   confirmed: z.literal(true),
   historyOptIn: z.boolean().default(false),
+});
+
+const tripLocationSchema = z.object({
+  lat: z.number().finite().min(-90).max(90),
+  lng: z.number().finite().min(-180).max(180),
+  accuracyM: z.number().finite().min(0),
+  simulated: z.boolean().optional(),
 });
 
 const uuidParamSchema = z.string().uuid();
@@ -116,6 +129,7 @@ function buildActiveTripPayload(trip: ActiveTripRow, stops: TripStopRow[]) {
       encodedPolyline: trip.encoded_polyline,
       providerMode: trip.provider_mode,
       historyOptIn: trip.history_opt_in,
+      etaSummary: eta,
       ...eta,
     },
     eta,
@@ -918,6 +932,196 @@ tripsRouter.post('/:id/stops/:stopId/complete', async (req, res, next) => {
 
     res.status(outcome.status).json(outcome.body);
   } catch (err) {
+    next(err);
+  }
+});
+
+tripsRouter.post('/:id/location', async (req, res, next) => {
+  try {
+    const tripIdParsed = uuidParamSchema.safeParse(req.params.id);
+    if (!tripIdParsed.success) {
+      res.status(400).json({ error: 'Invalid trip id.' });
+      return;
+    }
+
+    const parsed = tripLocationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: 'Invalid location update payload.',
+        details: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    const { lat, lng, accuracyM, simulated } = parsed.data;
+    if (accuracyM > MAX_GPS_ACCURACY_M) {
+      res.status(422).json({ error: 'GPS accuracy too low (>150m)' });
+      return;
+    }
+
+    const userId = req.authUser!.id;
+    const tripId = tripIdParsed.data;
+
+    const tripRes = await query<ActiveTripRow & { destination_place_id: string | null }>(
+      `SELECT id, version, status, origin_label, origin_lat, origin_lng,
+              destination_place_id, destination_label, destination_lat, destination_lng,
+              distance_m, drive_duration_s, visit_duration_s,
+              encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
+       FROM trips
+       WHERE id = $1 AND user_id = $2`,
+      [tripId, userId]
+    );
+
+    const trip = tripRes.rows[0];
+    if (!trip) {
+      res.status(404).json({ error: 'Trip not found.' });
+      return;
+    }
+    if (trip.status !== 'active') {
+      res.status(409).json({ error: 'Trip is not active.' });
+      return;
+    }
+
+    const stopsRes = await query<TripStopRow & { place_id: string | null }>(
+      `SELECT id, position, place_ref, place_id, label, formatted_address, lat, lng, visit_minutes, accessibility_status, completed_at
+       FROM trip_stops
+       WHERE trip_id = $1
+       ORDER BY position ASC`,
+      [trip.id]
+    );
+
+    const publicStops: TripStopRow[] = stopsRes.rows.map(({ place_id: _placeId, ...stop }) => stop);
+    const remainingStopsWithIds = stopsRes.rows.filter((s) => !s.completed_at);
+
+    const fallbackPoints: LatLng[] = [];
+    if (Number.isFinite(trip.origin_lat) && Number.isFinite(trip.origin_lng)) {
+      fallbackPoints.push({ lat: trip.origin_lat, lng: trip.origin_lng });
+    }
+    const nextStop = remainingStopsWithIds[0];
+    if (nextStop && Number.isFinite(nextStop.lat) && Number.isFinite(nextStop.lng)) {
+      fallbackPoints.push({ lat: nextStop.lat, lng: nextStop.lng });
+    } else if (Number.isFinite(trip.destination_lat) && Number.isFinite(trip.destination_lng)) {
+      fallbackPoints.push({ lat: trip.destination_lat, lng: trip.destination_lng });
+    }
+
+    const distanceFromRouteM = computeDistanceFromRouteM(
+      { lat, lng },
+      trip.encoded_polyline,
+      fallbackPoints
+    );
+    const roundedDistanceM = Math.round(distanceFromRouteM);
+
+    if (distanceFromRouteM <= OFF_ROUTE_THRESHOLD_M) {
+      const { trip: payload } = buildActiveTripPayload(trip, publicStops);
+      res.json({
+        status: 'on_route',
+        offRoute: false,
+        distanceFromRouteM: roundedDistanceM,
+        trip: payload,
+      });
+      return;
+    }
+
+    const maps = getMapsProvider();
+    const { result: route } = await withSingleTransientRetry(() =>
+      maps.computeRoute(
+        { lat, lng, label: 'Current Location' },
+        remainingStopsWithIds.map((s) => ({
+          placeId: s.place_id ?? undefined,
+          lat: s.lat,
+          lng: s.lng,
+          label: s.label,
+        })),
+        {
+          placeId: trip.destination_place_id ?? undefined,
+          lat: trip.destination_lat,
+          lng: trip.destination_lng,
+          label: trip.destination_label,
+        }
+      )
+    );
+
+    const outcome = await withTransaction(async (client) => {
+      const lockedRes = await client.query<ActiveTripRow>(
+        `SELECT id, version, status, origin_label, origin_lat, origin_lng,
+                destination_label, destination_lat, destination_lng,
+                distance_m, drive_duration_s, visit_duration_s,
+                encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
+         FROM trips
+         WHERE id = $1 AND user_id = $2
+         FOR UPDATE`,
+        [tripId, userId]
+      );
+
+      const lockedTrip = lockedRes.rows[0];
+      if (!lockedTrip) {
+        return { status: 404, body: { error: 'Trip not found.' } };
+      }
+      if (lockedTrip.status !== 'active') {
+        return { status: 409, body: { error: 'Trip is not active.' } };
+      }
+
+      const latestStopsRes = await client.query<TripStopRow>(
+        `SELECT id, position, place_ref, label, formatted_address, lat, lng, visit_minutes, accessibility_status, completed_at
+         FROM trip_stops
+         WHERE trip_id = $1
+         ORDER BY position ASC`,
+        [lockedTrip.id]
+      );
+
+      const remainingVisitMinutes = latestStopsRes.rows
+        .filter((s) => !s.completed_at)
+        .map((s) => s.visit_minutes);
+
+      const eta = computeEtaSummary({
+        driveDurationS: route.driveDurationS,
+        remainingVisitMinutes,
+        deadlineUtc: lockedTrip.deadline_utc ? new Date(lockedTrip.deadline_utc).toISOString() : null,
+        timezone: lockedTrip.timezone,
+      });
+
+      const updatedRes = await client.query<{ version: number }>(
+        `UPDATE trips
+         SET version = version + 1,
+             distance_m = $1,
+             drive_duration_s = $2,
+             visit_duration_s = $3,
+             encoded_polyline = $4,
+             updated_at = NOW()
+         WHERE id = $5
+         RETURNING version`,
+        [route.distanceM, eta.driveDurationS, eta.visitDurationS, route.encodedPolyline, lockedTrip.id]
+      );
+
+      const updatedTrip: ActiveTripRow = {
+        ...lockedTrip,
+        version: updatedRes.rows[0].version,
+        distance_m: route.distanceM,
+        drive_duration_s: eta.driveDurationS,
+        visit_duration_s: eta.visitDurationS,
+        encoded_polyline: route.encodedPolyline,
+      };
+      const { trip: payload } = buildActiveTripPayload(updatedTrip, latestStopsRes.rows);
+
+      return {
+        status: 200,
+        body: {
+          status: 'rerouted' as const,
+          offRoute: true as const,
+          distanceFromRouteM: roundedDistanceM,
+          simulated: Boolean(simulated),
+          trip: payload,
+        },
+      };
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  } catch (err) {
+    if (err instanceof MapsError) {
+      const status = err.code === 'QUOTA_EXHAUSTED' ? 503 : 502;
+      res.status(status).json({ error: err.message, code: err.code });
+      return;
+    }
     next(err);
   }
 });

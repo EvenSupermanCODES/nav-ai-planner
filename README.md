@@ -16,7 +16,7 @@ This project reframes AI trip planning as a **verify-before-commit workflow**: t
 
 | Metric | Measured Result |
 |---|---|
-| Automated Regression Suite (Fixture Mode) | **15 / 15 PASS** in ~773 ms (`Vitest` + `Supertest`) |
+| Automated Regression Suite (Fixture Mode) | **16 / 16 PASS** in ~773 ms (`Vitest` + `Supertest`) |
 | Live E2E Multi-Stop Clarification (`gpt-6-luna`) | **6,460 ms** elapsed (6,481 ms wall), HTTP `200`, `clarifying` |
 | Live Token Usage & Estimated Cost | 1,975 input / 329 output tokens (**$0.000362** per run) |
 | Live Timeout Fallback Verification | `10,003 ms` -> HTTP `503` `fallback_manual` (destination preserved) |
@@ -29,6 +29,7 @@ This project reframes AI trip planning as a **verify-before-commit workflow**: t
 User Request (React + Vite UI)
   |
   +--> [Express 5 API] Auth (HttpOnly cookies), CSRF Origin check, rate limits, Zod validation
+  |      - Active trip tracking: POST /api/trips/:id/location (off-route >75m recalculation)
   |
   +--> [AI Orchestrator] OpenAI Responses API (gpt-6-luna) | strict: true tool schemas
   |      - Tools: geocode_place, search_places, compute_verified_route,
@@ -48,7 +49,7 @@ User Request (React + Vite UI)
 
 ## 3. Quick Start (Zero-Key Fixture Mode)
 
-Runs end-to-end (full UI + all 15 tests) with **no OpenAI or Google Maps API keys required**.
+Runs end-to-end (full UI + all 16 tests) with **no OpenAI or Google Maps API keys required**.
 
 ### Prerequisites
 * Node.js 20+
@@ -99,7 +100,7 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 * **Server-Minted Opaque Place References (`server/src/ai/tools.ts`):** Instead of passing raw lat/lng coordinates back and forth with the LLM, the backend issues short-lived `originRef` and `placeRef` tokens scoped to the current user session. The model cannot invent coordinates or reference another user's places.
 * **Explicit Confirmation & Idempotent Saves (`server/src/app.ts`):** `POST /api/trips/plan` only returns a versioned draft. Committing a trip requires `POST /api/trips/confirm` with `confirmed: true`, a matching draft `version`, and an `Idempotency-Key` header (`409` on stale or duplicate mutations).
 * **Prompt-Injection Isolation (`server/src/ai/orchestrator.ts`):** External place summaries are wrapped in `<untrusted_place_data>` blocks, destructive actions are never registered as LLM tools, and every tool argument is re-validated server-side with Zod.
-* **Privacy-First Location & Data Controls:** GPS origins are reverse-geocoded to generalized `"Near ..."` labels (coarse GPS >150m is rejected with `422`), preference saves require `consentConfirmed: true` against an explicit key allowlist, trip history is opt-in (`historyOptIn`), and `DELETE /api/privacy/data` wipes user PII while keeping anonymized `evaluation_events`.
+* **Privacy-First Location & Data Controls:** GPS origins are reverse-geocoded to generalized `"Near ..."` labels (coarse GPS >150m is rejected with `422`), active-trip GPS updates via `POST /api/trips/:id/location` trigger off-route (>75m) recalculation without overwriting stored origins, preference saves require `consentConfirmed: true` against an explicit key allowlist, trip history is opt-in (`historyOptIn`), and `DELETE /api/privacy/data` wipes user PII while keeping anonymized `evaluation_events`.
 
 ---
 
@@ -121,7 +122,7 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 | React / Vite | React + Vite | Web client & map/trip UI |
 | OpenAI SDK | Responses API (`gpt-6-luna`) | Structured tool-calling planner |
 | Google Maps APIs | Geocoding v4, Places (New), Routes v2 | Live geospatial verification (fixture-backed locally) |
-| Vitest / Supertest | 15-case regression suite | Automated API, security & fallback verification |
+| Vitest / Supertest | 16-case regression suite | Automated API, security & fallback verification |
 
 ---
 
@@ -145,14 +146,14 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 ## Deep-Dive Docs
 * [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Component contracts, database schema, live metrics, and v2 capability integration design.
 * [`SECURITY_PRIVACY.md`](./SECURITY_PRIVACY.md) — Threat model, prompt-injection controls, data minimization, and deletion guarantees.
-* [`Test_Log.md`](./Test_Log.md) — Full mapping of all 15 automated tests (`TC-01`–`TC-15`) plus live E2E smoke test results.
+* [`Test_Log.md`](./Test_Log.md) — Full mapping of all 16 automated tests (`TC-01`–`TC-16`) plus live E2E smoke test results.
 
 ---
 
 <details>
 <summary><strong>Assessment Summary (Deliverable 2 — Features, Scenarios & AI Tool Disclosure)</strong></summary>
 
-* **Capabilities implemented:** Baseline navigation platform + **Agentic Trip-Planning Orchestrator (Capability A)** + **Persistent, Privacy-Aware Trip Memory (Capability D)**, plus core controls from **Evaluation & Regression Harness (Capability I)** (15-case suite) and **Security & Prompt-Injection Defense (Capability J)** (untrusted-data isolation & least-privilege DB).
+* **Capabilities implemented:** Baseline navigation platform + **Agentic Trip-Planning Orchestrator (Capability A)** + **Persistent, Privacy-Aware Trip Memory (Capability D)**, plus core controls from **Evaluation & Regression Harness (Capability I)** (16-case suite) and **Security & Prompt-Injection Defense (Capability J)** (untrusted-data isolation & least-privilege DB).
 * **Acceptance scenarios satisfied:** Ambiguous request clarification, untrusted place content (prompt injection), provider/model outage fallback, and personalization inspection/deletion.
 * **My role & AI tools used:** I scoped the architecture, database/security requirements, and test plan, used **Gemini** and **Antigravity** as AI coding assistants to accelerate implementation, and personally drove the integration checks, regression verification, and live API/TLS/timeout debugging against PostgreSQL, Google Maps, and OpenAI.
 

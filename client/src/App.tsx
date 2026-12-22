@@ -14,6 +14,7 @@ import {
   type ReadyPlanDraft,
   type SavedAddress,
   type TripHistoryEntry,
+  type TripLocationRequest,
   type UserPreference,
 } from './api';
 import { ActiveTripCard } from './components/ActiveTripCard';
@@ -133,6 +134,9 @@ export function App() {
   const [activeTripError, setActiveTripError] = useState<string | null>(null);
   const [busyStopId, setBusyStopId] = useState<string | null>(null);
   const [tripActionBusy, setTripActionBusy] = useState<'complete' | 'cancel' | null>(null);
+  const [locationBusy, setLocationBusy] = useState<boolean>(false);
+  const [locationNotice, setLocationNotice] = useState<string | null>(null);
+  const locationRequestSeqRef = useRef<number>(0);
 
   // Capability D state: preferences, saved addresses, history, privacy summary
   const [preferences, setPreferences] = useState<UserPreference[]>([]);
@@ -175,6 +179,9 @@ export function App() {
     setActiveTripError(null);
     setBusyStopId(null);
     setTripActionBusy(null);
+    locationRequestSeqRef.current += 1;
+    setLocationBusy(false);
+    setLocationNotice(null);
   }, []);
 
   const resetAllAccountState = useCallback(() => {
@@ -782,6 +789,8 @@ export function App() {
       setAiClarification(null);
       setAiFallback(null);
       setHistoryOptIn(false);
+      locationRequestSeqRef.current += 1;
+      setLocationNotice(null);
       setConfirmNotice(
         `Trip confirmed (${confirmed.preview.providerMode.toUpperCase()}). ${
           confirmed.historyOptIn ? 'Saved to opt-in history (30-day TTL).' : 'Not saved to history.'
@@ -809,11 +818,47 @@ export function App() {
     }
   };
 
+  const handleSimulateOffRoute = async (tripId: string, payload: TripLocationRequest) => {
+    const requestSeq = ++locationRequestSeqRef.current;
+    setLocationBusy(true);
+    setActiveTripError(null);
+    try {
+      const res = await api.postTripLocation(tripId, payload);
+      if (locationRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      setActiveTrip(res.trip);
+      if (res.status === 'rerouted') {
+        setLocationNotice(
+          res.simulated
+            ? `Off-route detected (${res.distanceFromRouteM}m) — route & ETA recalculated (Simulated GPS)`
+            : `Off-route detected (${res.distanceFromRouteM}m) — route & ETA recalculated`
+        );
+      } else {
+        setLocationNotice(
+          `On route (${res.distanceFromRouteM}m from path) — route & ETA unchanged.`
+        );
+      }
+    } catch (err) {
+      if (locationRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      setActiveTripError(err instanceof Error ? err.message : 'Could not update trip location.');
+    } finally {
+      if (locationRequestSeqRef.current === requestSeq) {
+        setLocationBusy(false);
+      }
+    }
+  };
+
   const handleCompleteTrip = async (tripId: string) => {
     setTripActionBusy('complete');
     setActiveTripError(null);
     try {
       const res = await api.completeTrip(tripId);
+      locationRequestSeqRef.current += 1;
+      setLocationBusy(false);
+      setLocationNotice(null);
       setActiveTrip(null);
       setConfirmNotice(
         res.retainedInHistory
@@ -833,6 +878,9 @@ export function App() {
     setActiveTripError(null);
     try {
       const res = await api.cancelTrip(tripId);
+      locationRequestSeqRef.current += 1;
+      setLocationBusy(false);
+      setLocationNotice(null);
       setActiveTrip(null);
       setConfirmNotice(
         res.retainedInHistory
@@ -1644,7 +1692,10 @@ export function App() {
                     error={activeTripError}
                     busyStopId={busyStopId}
                     tripActionBusy={tripActionBusy}
+                    locationBusy={locationBusy}
+                    locationNotice={locationNotice}
                     onCompleteStop={handleCompleteStop}
+                    onSimulateOffRoute={handleSimulateOffRoute}
                     onCompleteTrip={handleCompleteTrip}
                     onCancelTrip={handleCancelTrip}
                   />
