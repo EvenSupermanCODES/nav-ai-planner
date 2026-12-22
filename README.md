@@ -12,14 +12,14 @@ This project reframes AI trip planning as a **verify-before-commit workflow**: t
 
 **MVP / Business Value & Why It's Unique:** Nav AI Planner eliminates repetitive multi-search friction for multi-stop, preference-heavy trips—turning a single natural-language request into a verified route at roughly **$0.00036 per plan** (measured live). Traditional navigation apps excel at deterministic routing but can be rigid for conversational multi-stop intent, while typical LLM wrappers risk hallucinations and prompt injection. By pairing LLM intent and tool selection (**Agentic Trip-Planning Orchestrator (Capability A)** and **Persistent, Privacy-Aware Trip Memory (Capability D)**) with deterministic backend verification, Nav AI Planner delivers conversational ease without sacrificing routing integrity.
 
-### Measured Benchmark (Local PostgreSQL 16 + Live OpenAI & Google Maps | Dec 21, 2026)
+### Measured Benchmark (Local PostgreSQL 16 + Live OpenAI & Google Maps)
 
 | Metric | Measured Result |
 |---|---|
-| Automated Regression Suite (Fixture Mode) | **16 / 16 PASS** in ~773 ms (`Vitest` + `Supertest`) |
-| Live E2E Multi-Stop Clarification (`gpt-6-luna`) | **6,460 ms** elapsed (6,481 ms wall), HTTP `200`, `clarifying` |
-| Live Token Usage & Estimated Cost | 1,975 input / 329 output tokens (**$0.000362** per run) |
-| Live Timeout Fallback Verification | `10,003 ms` -> HTTP `503` `fallback_manual` (destination preserved) |
+| Automated Tests (Fixture Mode, Dec 22, 2026) | **16 / 16 PASS** in **852 ms** (`1.51s` runner total; `Vitest` + `Supertest`) |
+| Live E2E Multi-Stop Clarification (`gpt-6-luna`, Dec 21, 2026) | **6,460 ms** elapsed (6,481 ms wall), HTTP `200`, `clarifying` |
+| Live Token Usage & Estimated Cost (Dec 21, 2026) | 1,975 input / 329 output tokens (**$0.000362** per run) |
+| Live Timeout Fallback Verification (Dec 21, 2026) | `10,003 ms` -> HTTP `503` `fallback_manual` (destination preserved) |
 
 ---
 
@@ -41,8 +41,8 @@ User Request (React + Vite UI)
   |      - Server mints opaque originRef / placeRef tokens (blocks LLM coordinate fabrication)
   |
   +--> [PostgreSQL 16] Least-privilege hariat_app role
-         - Sessions, trip_drafts (versioned), trips (opt-in history),
-           saved_addresses, user_preferences (consent-gated), evaluation_events
+         - sessions, trip_drafts (versioned), trips (opt-in history),
+           saved_addresses, preferences (consent-gated), evaluation_events
 ```
 
 ---
@@ -57,21 +57,29 @@ Runs end-to-end (full UI + all 16 tests) with **no OpenAI or Google Maps API key
 
 ### 1. Clone & Configure Database
 ```bash
-git clone [https://github.com/EvenSupermanCODES/nav-ai-planner.git](https://github.com/EvenSupermanCODES/nav-ai-planner.git)
+git clone https://github.com/EvenSupermanCODES/nav-ai-planner.git
 cd nav-ai-planner
 cp .env.example server/.env
 ```
-Create the local database and roles using `server/migrations/001_init.sql`, then set `DATABASE_URL` in `server/.env`. Leave `MAPS_MODE=fixture` and `LLM_MODE=fixture` for zero-key mode.
+
+Create the local PostgreSQL database, owner/runtime roles, and schema (`server/migrations/001_init.sql`):
+```bash
+psql -U postgres -c "CREATE ROLE hariat_owner LOGIN PASSWORD 'change_owner_pw';"
+psql -U postgres -c "CREATE ROLE hariat_app LOGIN PASSWORD 'change_app_pw';"
+psql -U postgres -c "CREATE DATABASE hariat_nav OWNER hariat_owner;"
+psql -U hariat_owner -d hariat_nav -f server/migrations/001_init.sql
+psql -U hariat_owner -d hariat_nav -c "GRANT CONNECT ON DATABASE hariat_nav TO hariat_app; GRANT USAGE ON SCHEMA public TO hariat_app; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO hariat_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO hariat_app;"
+```
+In `server/.env`, set `DATABASE_URL` (`hariat_app`), `MIGRATION_DATABASE_URL` (`hariat_owner`), `SESSION_SECRET` (32+ chars), `DEMO_ALICE_PASSWORD`, and `DEMO_BOB_PASSWORD` (12+ chars each for `npm run seed`). Leave `MAPS_MODE=fixture` and `LLM_MODE=fixture` for zero-key mode.
 
 ### 2. Install & Run
 Open two terminals:
 
 ```bash
-# Terminal 1 — Backend (http://localhost:3001)
+# Terminal 1 — Backend (http://localhost:4000)
 cd server
 npm install
-npm run db:migrate
-npm run db:seed
+npm run seed
 npm run dev
 ```
 
@@ -83,7 +91,7 @@ npm run dev
 ```
 Sign in with the seeded demo accounts: `alice` or `bob`.
 
-### 3. Run the Regression Suite
+### 3. Run the Automated Tests
 ```bash
 cd server
 npm test
@@ -98,13 +106,13 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 ## 4. Core Engineering Techniques
 
 * **Server-Minted Opaque Place References (`server/src/ai/tools.ts`):** Instead of passing raw lat/lng coordinates back and forth with the LLM, the backend issues short-lived `originRef` and `placeRef` tokens scoped to the current user session. The model cannot invent coordinates or reference another user's places.
-* **Explicit Confirmation & Idempotent Saves (`server/src/app.ts`):** `POST /api/trips/plan` only returns a versioned draft. Committing a trip requires `POST /api/trips/confirm` with `confirmed: true`, a matching draft `version`, and an `Idempotency-Key` header (`409` on stale or duplicate mutations).
+* **Explicit Confirmation & Idempotent Saves (`server/src/routes/trips.ts`):** `POST /api/trips/plan` only returns a versioned draft. Committing a trip requires `POST /api/trips/confirm` with `confirmed: true`, a matching draft `version`, and an `Idempotency-Key` header (`409` on stale or duplicate mutations).
 * **Prompt-Injection Isolation (`server/src/ai/orchestrator.ts`):** External place summaries are wrapped in `<untrusted_place_data>` blocks, destructive actions are never registered as LLM tools, and every tool argument is re-validated server-side with Zod.
 * **Privacy-First Location & Data Controls:** GPS origins are reverse-geocoded to generalized `"Near ..."` labels (coarse GPS >150m is rejected with `422`), active-trip GPS updates via `POST /api/trips/:id/location` trigger off-route (>75m) recalculation without overwriting stored origins, preference saves require `consentConfirmed: true` against an explicit key allowlist, trip history is opt-in (`historyOptIn`), and `DELETE /api/privacy/data` wipes user PII while keeping anonymized `evaluation_events`.
 
 ---
 
-## 5. Bottlenecks & How They Were Navigated
+## 5. Real Problems Hit & Solved
 
 * **OpenAI `strict: true` Schema Rejection:** Initial live runs failed because `minimum`/`maximum` bounds on `search_places.maxResults` are rejected by OpenAI's strict JSON schema compiler. **Navigation:** Removed unsupported JSON Schema keywords from the tool definitions, made optional fields nullable (`['integer', 'null']`), and kept numeric bounds enforced server-side in Zod.
 * **10-Second Connect Timeout on Virtual Network Adapter:** Live `fetch()` calls to `api.openai.com` stalled at ~10.6s (`UND_ERR_CONNECT_TIMEOUT`) while `curl -4` succeeded in 1.6s. **Navigation:** Isolated DNS (`172.30.0.1`), TCP (53 ms), and TLS layers—proving the local virtual adapter was dropping Node's larger TLS 1.3 ClientHello packets. Verified clean live execution with `NODE_OPTIONS=--tls-max-v1.2` without hardcoding a TLS downgrade in application code.
@@ -126,9 +134,9 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 
 ---
 
-## 7. Intentional Tradeoffs & Known Limitations
+## 7. Known Limitations & Tradeoffs
 
-* **Native PostgreSQL over Docker in v1:** Kept v1 on native local PostgreSQL to minimize moving parts during the 5-day build; requires creating the local DB/role once before running migrations.
+* **Manual PostgreSQL Role & Schema Bootstrap:** Although `docker-compose.yml` is included to start PostgreSQL 16, creating the least-privilege roles and applying `server/migrations/001_init.sql` is still a one-time manual step.
 * **Read-Time TTL Filtering over Background Sweeper:** Expired rows in `sessions`, `trip_drafts`, `trips`, and `idempotency_keys` are filtered out on reads (`expires_at > NOW()`), but physical deletion from disk still needs a scheduled background SQL job.
 * **25s Live Timeout Default:** Prioritizes completing real multi-turn tool calls over aggressively aborting at 10s; can be dialed back to `10000` in `.env` for strict latency budgets.
 * **Fixture Mode vs. Live Traffic:** Default `fixture` mode uses deterministic local data so reviewers can test without billing keys; live traffic and real place discovery require `MAPS_MODE=live` and `LLM_MODE=live`.
@@ -137,7 +145,7 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 
 ## 8. Future Plans & Next Explorations (v2+)
 
-* **One-Command Docker Compose:** Add a `docker-compose.yml` for PostgreSQL with an auto-init script so any developer can boot the database in one command.
+* **Automated Docker DB Init:** Mount an auto-init script into `docker-compose.yml` so PostgreSQL roles and `001_init.sql` initialize automatically on first boot.
 * **Scheduled TTL Cleanup Job:** Add a background worker to physically purge expired sessions, drafts, and idempotency keys.
 * **Expanded AI Capabilities:** Multi-objective route optimization (hard/soft constraints), real-time voice input with barge-in, predictive ETA ranges, live disruption rerouting, vision-based sign/entrance extraction, and local RAG notes. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for how each plugs into the current backend.
 
@@ -153,9 +161,13 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 <details>
 <summary><strong>Assessment Summary (Deliverable 2 — Features, Scenarios & AI Tool Disclosure)</strong></summary>
 
-* **Capabilities implemented:** Baseline navigation platform + **Agentic Trip-Planning Orchestrator (Capability A)** + **Persistent, Privacy-Aware Trip Memory (Capability D)**, plus core controls from **Evaluation & Regression Harness (Capability I)** (16-case suite) and **Security & Prompt-Injection Defense (Capability J)** (untrusted-data isolation & least-privilege DB).
-* **Acceptance scenarios satisfied:** Ambiguous request clarification, untrusted place content (prompt injection), provider/model outage fallback, and personalization inspection/deletion.
-* **My role & AI tools used:** I scoped the architecture, database/security requirements, and test plan, used **Gemini** and **Antigravity** as AI coding assistants to accelerate implementation, and personally drove the integration checks, regression verification, and live API/TLS/timeout debugging against PostgreSQL, Google Maps, and OpenAI.
+* **Feature-to-Scenario Mapping:**
+  * **Baseline Navigation & Active Tracking:** Manual route form fallback, timezone-aware ETA, stop completion, and live GPS noise rejection + off-route (`>75m`) recalculation (`POST /api/trips/:id/location`) -> *Core navigation & active-trip tracking*.
+  * **Agentic Trip-Planning Orchestrator (Capability A):** Strict 5-tool calling, candidate clarification, versioned drafts, and `503` manual fallback -> *Ambiguous request clarification & AI timeout/outage fallback*.
+  * **Persistent, Privacy-Aware Trip Memory (Capability D):** Consent-gated allowlisted preferences, opt-in history, saved addresses, privacy summary, and atomic purge (`DELETE /api/privacy/data`) -> *Personalization control (inspect, edit, delete)*.
+  * **Evaluation & Regression Harness — Core (Capability I):** 16 automated API/DB tests (`TC-01`–`TC-16`) + anonymized `evaluation_events` telemetry -> *Repeatable regression verification*.
+  * **Security & Prompt-Injection Defense — Core (Capability J):** `<untrusted_place_data>` isolation, tool allowlist, server-minted opaque refs, CSRF/session auth, and least-privilege `hariat_app` role -> *Untrusted place content (prompt injection) & user isolation*.
+* **My role & AI tools used:** I scoped the architecture, database/security requirements, and test plan, used **Gemini** and **Antigravity** as AI coding assistants to accelerate implementation, and personally drove the integration checks, 16-test regression verification, and live API/TLS/timeout debugging against PostgreSQL, Google Maps, and OpenAI.
 
 *Note: Letter labels (Capability A, D, I, J) map directly to the project assessment's capability list.*
 

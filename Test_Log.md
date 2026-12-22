@@ -1,10 +1,10 @@
 # Test Log — Nav AI Planner (`nav-ai-planner`)
 
-## Measured Summary (Dec 21, 2026 | Commit `7179ce1`)
+## Measured Summary (Automated Suite: Dec 22, 2026 | Live E2E: Dec 21, 2026, Commit `7179ce1`)
 
 | Check | Mode / Config | Measured Result | Status |
 |---|---|---|---|
-| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **~773 ms** (`755 ms` initial, `1.38s` runner total) | **PASS** |
+| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **852 ms** (`1.51s` runner total) | **PASS** |
 | **Live E2E Multi-Stop Clarification** | Live Google Maps + OpenAI (`gpt-6-luna`, `AI_TIMEOUT_MS=25000`) | HTTP `200`, `status: "clarifying"` in **6,460 ms** (**6,481 ms** wall) | **PASS** |
 | **Live Token Usage & Cost** | Live OpenAI Responses API (`store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
 | **Live Timeout Fallback** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
