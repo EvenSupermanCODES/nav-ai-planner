@@ -1,47 +1,87 @@
-# Hariat Nav AI
+# Nav AI Planner (`nav-ai-planner`)
 
-A multi-stop navigation prototype built with **Node.js, Express 5, TypeScript, PostgreSQL 16, and React 19 / Vite**.
+**Nav AI Planner** (`nav-ai-planner`) is a full-stack AI multi-stop trip planner built with **Node.js, Express 5, TypeScript, PostgreSQL 16, and React 19 / Vite**. It turns natural-language requests into verified multi-stop routes using OpenAI tool calling, Google Maps APIs, and PostgreSQL—without letting the LLM hallucinate coordinates, invent travel times, or bypass privacy controls. The server owns authentication, place resolution, route/ETA math, and all database writes, while keeping a deterministic manual route form available at every step.
 
-The server owns authentication, place lookups, route and ETA math, and database writes. The AI planner can only call 5 strict read/drafting tools and must ask the user to confirm a draft before any trip becomes active. If AI planning fails or times out, the manual route form remains usable with the user's starting location preserved.
+### Key Engineering Highlights
+
+- **Opaque server-minted place tokens**: Every geocode or place search returns a short-lived server-issued `originRef`/`placeRef` backed by PostgreSQL (`session_place_refs`), making it impossible for the LLM or client to fabricate coordinates or places.
+- **Strict tool schemas & Zod validation**: The orchestrator exposes only 5 read/drafting tools (`geocode_place`, `search_places`, `compute_verified_route`, `request_clarification`, `finalize_trip_draft`) validated with Zod, bounded tool rounds, versioned drafts, and explicit confirmation + `Idempotency-Key` before any trip becomes active.
+- **Prompt-injection defense**: External place descriptions are wrapped in `<untrusted_place_data>` delimiters, the model has zero access to SQL, shell, HTTP, or destructive tools, and least-privilege PostgreSQL roles separate DDL (`hariat_owner`) from runtime DML (`hariat_app`).
+- **Privacy-first GPS minimization & opt-in history**: Raw browser coordinates are converted server-side to area-level `"Near ..."` labels, memory is consent-gated to 3 non-sensitive preference keys, trip history is off by default, and users can inspect or transactionally purge all personal data.
+- **Zero-key fixture mode for instant local testing**: Deterministic local places, Haversine estimates, and a scripted fixture LLM let you run the full app and all 15 Vitest + Supertest regression and adversarial tests locally at `$0` API cost.
+- **Graceful fallback on AI failure**: Timeouts or provider errors return a structured `503 fallback_manual` response with `preservedOriginRef`, handing off cleanly to the manual route form without losing the user's starting location.
 
 ---
 
 ## Quickstart (Zero-Key Fixture Mode)
 
-By default, the app runs in fixture mode using local St. John's, NL places, Haversine distance estimates, and a scripted fixture LLM—no Google Maps or OpenAI keys needed.
+Runs end-to-end with local places, Haversine estimates, and a scripted fixture LLM—no OpenAI or Google Maps keys required.
 
-1. **Install dependencies and start PostgreSQL 16** (requires Node.js 20+):
-   ```bash
-   docker compose up -d
-   cd server && npm install
-   cd ../client && npm install
-   ```
-2. **Create `server/.env` from the blank template**:
+1. **Prerequisites**: Install **Node.js 20+**, **PostgreSQL 16** (local install or `POSTGRES_PASSWORD=postgres docker compose up -d`), and `psql`.
+2. **Database & `.env` setup**:
    ```bash
    cp .env.example server/.env
-   ```
-   Set your local PostgreSQL URLs, a 32+ character `SESSION_SECRET`, and demo passwords (`DEMO_ALICE_PASSWORD`, `DEMO_BOB_PASSWORD`, 12+ characters each). Leave `MAPS_MODE=fixture` and `LLM_MODE=fixture`. (`client/.env` is optional in fixture mode—the UI shows a route summary fallback when no browser Maps key is set.)
-3. **Run the database migration and seed demo users (`alice`, `bob`)**:
-   ```bash
+   # Edit server/.env: set DATABASE_URL, MIGRATION_DATABASE_URL, SESSION_SECRET (32+ chars),
+   # DEMO_ALICE_PASSWORD, and DEMO_BOB_PASSWORD (12+ chars). Keep MAPS_MODE=fixture and LLM_MODE=fixture.
    psql "$MIGRATION_DATABASE_URL" -f server/migrations/001_init.sql
-   cd server && npm run seed
    ```
-4. **Start the app and run the automated test suite**:
+3. **Install & Run**:
    ```bash
    # Terminal 1 — Express API (http://localhost:4000)
-   cd server && npm run dev
+   cd server && npm install && npm run seed && npm run dev
 
    # Terminal 2 — React / Vite client (http://localhost:5173)
-   cd client && npm run dev
-
-   # Automated regression suite (15/15 passing in fixture mode against PostgreSQL)
+   cd client && npm install && npm run dev
+   ```
+   Open `http://localhost:5173` and sign in as `alice` or `bob` (`client/.env` is optional in fixture mode).
+4. **Run Tests**:
+   ```bash
    cd server && npm test
    ```
-   Open `http://localhost:5173` and sign in as **`alice`** or **`bob`**. If browser GPS is denied or inaccurate, choose **Manual Origin** to search and pick a starting point.
+   Executes all 15 Vitest + Supertest integration and adversarial tests against PostgreSQL in fixture mode.
+
+### Live Mode (Optional)
+
+To switch from fixture mode to live Google Maps Platform (Geocoding v4, Places New, Routes v2) and OpenAI Responses API:
+
+- In `server/.env`, set `MAPS_MODE=live`, `LLM_MODE=live`, `GOOGLE_MAPS_SERVER_KEY`, `OPENAI_API_KEY`, `OPENAI_MODEL=gpt-6-luna`, `AI_TIMEOUT_MS=25000`, and `MAPS_DAILY_CALL_CAP=75`.
+- In `client/.env`, set `VITE_API_BASE_URL=http://localhost:4000` and a referrer-restricted `VITE_GOOGLE_MAPS_JS_KEY`.
+- Restart `server` and `client`, or run `node scripts/smoke-providers.mjs` to test live provider connectivity directly (4 live API calls).
+- If a local VPN or virtual network adapter drops Node.js TLS 1.3 handshakes, prefix Node commands with `NODE_OPTIONS=--tls-max-v1.2`.
 
 ---
 
-## Submission Summary (Deliverable 2)
+## Architecture & Docs
+
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — System trust boundaries, REST/tool schemas, live provider benchmarks, and v2 extension points.
+- [`SECURITY_PRIVACY.md`](./SECURITY_PRIVACY.md) — Threat model, prompt-injection mitigations, data inventory, and retention controls.
+- [`Test_Log.md`](./Test_Log.md) — Automated test results (`TC-01`–`TC-15`) and live E2E provider verification log.
+
+---
+
+## Engineering Trade-offs & v2 Roadmap
+
+### v1 Trade-offs
+
+- **25s live multi-turn timeout vs. 10s target**: Live multi-round `gpt-6-luna` tool calling exceeded the initial 10s deadline (`10,003 ms` timeout). Setting the default `AI_TIMEOUT_MS=25000` gives multi-turn live orchestration reliable completion headroom while preserving strict caps (`MAX_TOOL_ROUNDS=6`, `MAX_OUTPUT_TOKENS=800`) and the deterministic `503 fallback_manual` handoff.
+- **Fixture-first testing**: Running `npm test` against deterministic fixture adapters keeps the 15-case integration and adversarial suite fast (~760 ms), repeatable, and `$0`, while live OpenAI (`store: false`) and Google Maps (`TRAFFIC_UNAWARE`, bounded by `MAPS_DAILY_CALL_CAP=75`) paths are verified via opt-in smoke runs.
+- **Read-time TTL filtering & single-node limits**: Every database query enforces `expires_at > NOW()` so expired sessions, place refs, drafts, saved addresses, and trip history are immediately inaccessible; a background SQL sweeper and Redis-backed rate limiting are scoped for multi-instance deployment.
+
+### v2 Roadmap
+
+Each v2 capability extends the same server-owned draft, verification, and explicit confirmation pipeline without granting the LLM direct write access:
+
+- **Docker Compose for 1-command Postgres**: Automated role provisioning (`hariat_owner`/`hariat_app`), schema migration, and seed bootstrap on container startup.
+- **Constraint optimization**: Deterministic stop-order scoring inside `compute_verified_route` for opening hours, hard accessibility needs, and arrival deadlines.
+- **Voice mode**: Browser speech-to-text / text-to-speech posting to existing `/api/trips/plan` endpoints while preserving explicit trip confirmation.
+- **Live disruptions & traffic-aware ETA**: Traffic-aware routing, anonymized ETA calibration, and road-closure/weather alerts that generate versioned reroute drafts.
+- **Vision (sign & accessibility check)**: Schema-validated extraction of parking and accessibility signage from uploaded photos, treated as untrusted hints until verified.
+- **Local RAG**: Read-only `search_local_notes` tool backed by PostgreSQL (`pgvector` or full-text search) returning `<untrusted_place_data>`-wrapped venue and campus facts.
+
+---
+
+<details>
+<summary>Assessment & Evaluation Mapping</summary>
 
 ### Features Implemented
 - **Baseline + Manual Route Form**: Always-available manual multi-stop planner (`POST /api/trips/plan` with `mode: "manual"`), Google Maps JS rendering (with graceful text/route fallback without a browser key), explicit trip confirmation with `Idempotency-Key`, active stop completion, and timezone-aware ETA updates.
@@ -65,78 +105,4 @@ By default, the app runs in fixture mode using local St. John's, NL places, Have
 - **Antigravity / Gemini** was used for implementation assistance (code scaffolding, refactoring, test writing, and documentation drafts).
 - All code, schema changes, security rules, and documentation were reviewed, edited, and manually verified by Jawad against PostgreSQL, the automated regression suite, and live provider smoke runs.
 
----
-
-## Trade-offs & Known Limitations
-
-- **25-second live AI timeout vs. 10-second target**: The original 10-second target (`AI_TIMEOUT_MS=10000`) timed out at `10,003 ms` during live multi-turn `gpt-6-luna` tool orchestration. Raising the default to `AI_TIMEOUT_MS=25000` allows multi-round live calls (which averaged ~6.5s for a clarifying turn in live testing) to finish reliably while keeping hard caps (`MAX_TOOL_ROUNDS=6`, `MAX_OUTPUT_TOKENS=800`) and the same `503 fallback_manual` degradation path.
-- **Fixture vs. live mode boundaries**:
-  - **Fixture mode** (default for local dev and `npm test`) uses deterministic St. John's, NL places, Haversine distance math, simulated transient retries, and a scripted fixture LLM so tests cost `$0` and never hit external APIs.
-  - **Live mode** uses real Google Maps APIs (`TRAFFIC_UNAWARE` Routes v2, bounded by `MAPS_DAILY_CALL_CAP=75`/service/day) and OpenAI Responses API (`store: false`). On networks where a local VPN or virtual adapter drops TLS 1.3 handshakes, Node.js requires `NODE_OPTIONS=--tls-max-v1.2`.
-  - Browser-specific interactions (GPS permission prompts and Google Maps JS polyline rendering) were verified interactively rather than with headless browser automation.
-- **Expired-row SQL garbage collection**: Every query filters out expired records with `expires_at > NOW()`, so expired sessions, place refs, drafts, saved addresses, and trip history rows are never returned. However, a scheduled background SQL sweeper (`DELETE ... WHERE expires_at <= NOW()`) is not yet wired to reclaim disk rows automatically.
-- **Single-instance defaults**: Rate limiting (`60 req/min` on `/api`) uses `express-rate-limit`'s in-memory store, which fits a single-node prototype but would move to a shared store (e.g., Redis) for multi-instance deployment.
-
----
-
-## Future Work & Version Plan (v2+)
-
-All future capabilities plug into the same server-owned draft, verification, and confirmation pipeline rather than granting the LLM direct write access.
-
-| Capability | Current Status | v2+ Plan & How It Connects |
-|---|---|---|
-| **B · Hard Constraint Scoring & Stop Ordering** | **Design-only** *(basic deadline slack & `avoidTolls` preference exist in v1)* | Add a deterministic constraint scorer (`services/constraints.ts`) called inside `compute_verified_route` to rank stop orders against opening hours, hard accessibility requirements, and arrival deadlines before creating a draft. |
-| **C · Voice Input & Hands-Free Mode** | **Design-only** | Add browser speech-to-text / text-to-speech in `client/` that posts transcripts to existing `POST /api/trips/plan` and reads back concise route/clarification prompts without bypassing explicit confirmation. |
-| **E · Live Traffic & Learned ETA** | **Design-only** *(fixture mode uses simulated Haversine times; live v1 uses `TRAFFIC_UNAWARE`)* | Switch `LiveGoogleMapsProvider` to traffic-aware routing and add an optional residual calibration layer inside `services/eta.ts` fed by anonymized leg durations. |
-| **F · Live Disruptions & Rerouting** | **Design-only** *(transient route retry is simulated in fixture mode via `TC-08`)* | Poll road-closure/weather feeds in a server adapter, attach disruption warnings to active trips, and generate a new versioned `trip_drafts` proposal requiring user confirmation to reroute. |
-| **G · Sign & Accessibility Image Understanding** | **Design-only** | Add an image-upload endpoint (`POST /api/places/sign-check`) that extracts structured parking/ramp constraints with strict schema validation and treats visual output as untrusted hints until verified. |
-| **H · Local Knowledge & Transit RAG** | **Design-only** | Add a read-only `search_local_notes` tool backed by PostgreSQL (`pgvector` or full-text search) returning `<untrusted_place_data>`-wrapped local venue/campus facts into the existing orchestrator. |
-| **I · Evaluation Harness & Telemetry** | **Implemented (core) / Design-only (v2+ runner)** | Anonymized `evaluation_events` logging (latency, outcome, tokens, cost) and the 15-case fixture regression suite are **implemented**; v2+ adds an offline multi-prompt benchmark runner and quality dashboard. |
-| **J · Security & Hardening** | **Implemented (core) / Design-only (v2+ ops)** | Auth, CSRF guard, per-user isolation, least-privilege DB role, strict tool allowlist, and prompt-injection defense are **implemented**; v2+ adds Redis-backed rate limiting, a scheduled expired-row SQL sweeper, and automated adversarial fuzzing. |
-
----
-
-## Live Mode Setup (Optional)
-
-To run against live Google Maps Platform and OpenAI Responses API:
-
-1. In `server/.env`, switch modes and add server-side keys:
-   ```dotenv
-   MAPS_MODE=live
-   LLM_MODE=live
-   GOOGLE_MAPS_SERVER_KEY=<your-server-key>   # Geocoding API v4, Places API (New), Routes API v2
-   MAPS_DAILY_CALL_CAP=75                     # Persistent daily cap per service in PostgreSQL
-   OPENAI_API_KEY=<your-openai-key>
-   OPENAI_MODEL=gpt-6-luna
-   AI_TIMEOUT_MS=25000
-   ```
-2. In `client/.env`, add a referrer-restricted browser Maps JS key:
-   ```dotenv
-   VITE_API_BASE_URL=http://localhost:4000
-   VITE_GOOGLE_MAPS_JS_KEY=<your-browser-restricted-js-key>
-   ```
-3. Restart `server` and `client`. To verify provider connectivity directly (incurs 4 live API calls), run `node scripts/smoke-providers.mjs`.
-   > If a local VPN or virtual network adapter drops Node.js TLS 1.3 handshakes, prefix commands with `NODE_OPTIONS=--tls-max-v1.2`.
-
----
-
-## Repository Layout & Documentation
-
-```text
-hariat-nav-ai/
-├── .env.example                 # Blank environment template (secrets never committed)
-├── docker-compose.yml           # Local PostgreSQL 16 container
-├── ARCHITECTURE.md              # Architecture, trade-offs, live benchmark, and B–J integration map
-├── SECURITY_PRIVACY.md          # Threat model, prompt-injection defense, and data retention
-├── Test_Log.md                  # 15 automated test cases (TC-01–TC-15) + live E2E smoke test log
-├── scripts/smoke-providers.mjs  # Opt-in live provider connectivity check
-├── server/
-│   ├── migrations/001_init.sql  # PostgreSQL 16 schema
-│   ├── tests/regression.test.ts # 15 Vitest + Supertest regression/adversarial tests
-│   └── src/                     # Express routes, AI orchestrator, Maps adapters, auth, ETA engine
-└── client/src/                  # React 19 / Vite planner, map view, active trip, and privacy UI
-```
-
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — System design, data contracts, live benchmark, and deferred capabilities B–J integration table.
-- [SECURITY_PRIVACY.md](./SECURITY_PRIVACY.md) — Threat model, mitigations, data inventory, and retention rules.
-- [Test_Log.md](./Test_Log.md) — Full results for `TC-01`–`TC-15` and Dec 21, 2026 live E2E verification.
+</details>
