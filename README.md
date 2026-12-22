@@ -87,7 +87,7 @@ npm test
 ```
 
 ### Optional: Live Mode (OpenAI + Google Maps)
-Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER_KEY` in `server/.env` (plus `VITE_GOOGLE_MAPS_BROWSER_KEY` in `client/.env`).
+Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER_KEY` in `server/.env` (plus `VITE_GOOGLE_MAPS_JS_KEY` in `client/.env`).
 *Note: If a local VPN or virtual network adapter stalls Node's TLS 1.3 handshake to `api.openai.com`, start the server with `NODE_OPTIONS=--tls-max-v1.2`.*
 
 ---
