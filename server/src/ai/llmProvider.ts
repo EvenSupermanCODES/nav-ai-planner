@@ -27,6 +27,33 @@ export class LlmError extends Error {
   }
 }
 
+export function logSanitizedError(tag: string, err: unknown): void {
+  const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const status = typeof rec?.status === 'number' ? rec.status : null;
+  const code =
+    typeof rec?.code === 'string' || typeof rec?.code === 'number' ? String(rec.code) : null;
+  const name =
+    err instanceof Error && err.name
+      ? err.name
+      : typeof rec?.name === 'string' && rec.name
+        ? rec.name
+        : 'UnknownError';
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof rec?.message === 'string'
+        ? rec.message
+        : 'Unknown error';
+  const message = rawMessage
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+)\b/gi, '[REDACTED]')
+    .slice(0, 300);
+
+  console.error(
+    `[${tag}] status=${status ?? 'none'} code=${code ?? 'none'} name=${name} message=${JSON.stringify(message)}`
+  );
+}
+
 export function estimateResponsesCostUsd(inputTokens: number, outputTokens: number): number {
   const cost = (inputTokens * 0.1 + outputTokens * 0.5) / 1_000_000;
   return Number(cost.toFixed(6));
@@ -47,6 +74,7 @@ export class LiveOpenAiProvider implements LlmProvider {
     if (!this.client) {
       this.client = new OpenAI({
         apiKey: config.OPENAI_API_KEY,
+        timeout: config.AI_TIMEOUT_MS,
         maxRetries: 0,
       });
     }
@@ -149,14 +177,19 @@ export class LiveOpenAiProvider implements LlmProvider {
         usage,
       };
     } catch (err) {
+      logSanitizedError('LiveOpenAiProvider', err);
       const isAbort =
         params.signal.aborted ||
         (err instanceof Error &&
           (err.name === 'AbortError' ||
             err.name === 'APIUserAbortError' ||
+            err.name === 'APIConnectionTimeoutError' ||
             /abort|timeout/i.test(err.message)));
       if (isAbort) {
-        throw new LlmError('AI_TIMEOUT', 'AI planner exceeded the 10-second deadline.');
+        throw new LlmError(
+          'AI_TIMEOUT',
+          `AI planner exceeded the ${config.AI_TIMEOUT_MS}ms deadline.`
+        );
       }
       throw new LlmError('AI_UNAVAILABLE', 'AI planner is temporarily unavailable.');
     }

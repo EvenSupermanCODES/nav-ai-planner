@@ -21,7 +21,14 @@ const geocodePlaceArgsSchema = z
 const searchPlacesArgsSchema = z
   .object({
     query: z.string().trim().min(2).max(140),
-    maxResults: z.number().int().min(1).max(5).default(3),
+    maxResults: z
+      .number()
+      .int()
+      .min(1)
+      .max(5)
+      .nullable()
+      .optional()
+      .transform((v) => v ?? 3),
   })
   .strict();
 
@@ -31,7 +38,7 @@ const computeVerifiedRouteArgsSchema = z
     stopRefs: z.array(refIdSchema).max(6),
     destinationRef: refIdSchema,
     deadlineUtc: z.string().datetime().nullable().optional(),
-    timezone: z.string().max(64).optional(),
+    timezone: z.string().max(64).nullable().optional(),
   })
   .strict();
 
@@ -94,10 +101,9 @@ export const ORCHESTRATOR_TOOLS: LlmToolDefinition[] = [
           description: 'Place or business search query.',
         },
         maxResults: {
-          type: 'integer',
-          minimum: 1,
-          maximum: 5,
-          description: 'Maximum number of candidates to return (1-5).',
+          type: ['integer', 'null'],
+          description:
+            'Optional maximum number of candidates to return (1-5), or null for default (3).',
         },
       },
       required: ['query', 'maxResults'],
@@ -131,8 +137,9 @@ export const ORCHESTRATOR_TOOLS: LlmToolDefinition[] = [
           description: 'Optional ISO-8601 UTC deadline timestamp, or null if none.',
         },
         timezone: {
-          type: 'string',
-          description: 'IANA timezone identifier (e.g. America/St_Johns).',
+          type: ['string', 'null'],
+          description:
+            'Optional IANA timezone identifier (e.g. America/St_Johns), or null to use the session default.',
         },
       },
       required: ['originRef', 'stopRefs', 'destinationRef', 'deadlineUtc', 'timezone'],

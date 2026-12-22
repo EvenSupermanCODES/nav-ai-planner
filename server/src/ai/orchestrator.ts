@@ -4,7 +4,7 @@ import { query } from '../db.js';
 import { getMapsProvider } from '../maps/index.js';
 import { MapsError } from '../maps/types.js';
 import { normalizeTimezone } from '../services/eta.js';
-import { getLlmProvider, LlmError, parseFixtureIntent } from './llmProvider.js';
+import { getLlmProvider, LlmError, logSanitizedError, parseFixtureIntent } from './llmProvider.js';
 import { executeToolCall, ORCHESTRATOR_TOOLS, type ToolExecutionContext } from './tools.js';
 import {
   PROMPT_VERSION,
@@ -363,6 +363,8 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
       ctx.hadBlockedToolAttempt ? 'BLOCKED_TOOL_ATTEMPT' : 'MAX_ROUNDS_EXCEEDED'
     );
   } catch (err) {
+    logSanitizedError('TripOrchestrator', err);
+
     if (err instanceof MapsError) {
       await recordEvaluationEvent({
         runId,
