@@ -97,9 +97,35 @@ cd server
 npm test
 ```
 
-### Optional: Live Mode (OpenAI + Google Maps)
-Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER_KEY` in `server/.env` (plus `VITE_GOOGLE_MAPS_JS_KEY` in `client/.env`).
-*Note: If a local VPN or virtual network adapter stalls Node's TLS 1.3 handshake to `api.openai.com`, start the server with `NODE_OPTIONS=--tls-max-v1.2`.*
+### Optional: Switching to Live Mode (OpenAI + Google Maps)
+
+1. **Google Cloud setup:** Create or select a Google Cloud project with billing enabled (or use a Maps Demo Key) and enable these exact APIs:
+   * **Geocoding API**
+   * **Places API (New)**
+   * **Routes API**
+   * **Maps JavaScript API** *(if rendering live browser map tiles)*
+2. **OpenAI setup:** Provide an `OPENAI_API_KEY` with access to the configured model in `.env.example` (`OPENAI_MODEL=gpt-6-luna`, or update `OPENAI_MODEL` to a Responses API-compatible model on your account).
+3. **Update `server/.env` (and `client/.env` if using a restricted browser map key):**
+   * In `server/.env`, switch modes to `live` and set the exact variable names from `.env.example`:
+     ```env
+     MAPS_MODE=live
+     LLM_MODE=live
+     GOOGLE_MAPS_SERVER_KEY=your_google_maps_server_key
+     OPENAI_API_KEY=your_openai_api_key
+     OPENAI_MODEL=gpt-6-luna
+     ```
+     *(Keep `GOOGLE_MAPS_SERVER_KEY` out of `client/`; `MAPS_DAILY_CALL_CAP=75` caps daily server map calls.)*
+   * *(Optional, for live browser map tiles)* In `client/.env`, set a separate HTTP-referrer-restricted browser key:
+     ```env
+     VITE_GOOGLE_MAPS_JS_KEY=your_google_maps_js_key
+     ```
+4. **Verify live credentials before booting the UI:** From the repository root (the script reads `server/.env`), run:
+   ```bash
+   node scripts/smoke-providers.mjs
+   ```
+   Confirm all four checks report `ok: true` (Geocoding v4, Places (New), Compute Routes v2, and OpenAI Responses API), then start or restart the backend (`cd server && npm run dev`).
+
+*Note: If a local VPN or virtual network adapter stalls Node's TLS 1.3 handshake to `api.openai.com`, run the smoke check and backend with `NODE_OPTIONS=--tls-max-v1.2`.*
 
 ---
 
