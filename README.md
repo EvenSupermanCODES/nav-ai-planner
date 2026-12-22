@@ -10,6 +10,8 @@ Letting an LLM plan navigation directly creates predictable failure modes: hallu
 
 This project reframes AI trip planning as a **verify-before-commit workflow**: the model proposes structured tool calls, the Express backend validates every argument and mints opaque place references, ambiguous requests pause for user clarification, and no trip is saved until the user explicitly confirms.
 
+**MVP / Business Value & Why It's Unique:** Nav AI Planner eliminates repetitive multi-search friction for multi-stop, preference-heavy trips—turning a single natural-language request into a verified route at roughly **$0.00036 per plan** (measured live). Traditional navigation apps excel at deterministic routing but can be rigid for conversational multi-stop intent, while typical LLM wrappers risk hallucinations and prompt injection. By pairing LLM intent and tool selection (**Agentic Trip-Planning Orchestrator (Capability A)** and **Persistent, Privacy-Aware Trip Memory (Capability D)**) with deterministic backend verification, Nav AI Planner delivers conversational ease without sacrificing routing integrity.
+
 ### Measured Benchmark (Local PostgreSQL 16 + Live OpenAI & Google Maps | Dec 21, 2026)
 
 | Metric | Measured Result |
@@ -150,8 +152,10 @@ Set `MAPS_MODE=live`, `LLM_MODE=live`, `OPENAI_API_KEY`, and `GOOGLE_MAPS_SERVER
 <details>
 <summary><strong>Assessment Summary (Deliverable 2 — Features, Scenarios & AI Tool Disclosure)</strong></summary>
 
-* **Capabilities implemented:** Baseline navigation platform + **Capability A** (Agentic trip-planning orchestrator) + **Capability D** (Persistent, privacy-aware memory & preferences), plus core controls from **I** (15-case evaluation/regression suite) and **J** (prompt-injection defense & least-privilege DB).
+* **Capabilities implemented:** Baseline navigation platform + **Agentic Trip-Planning Orchestrator (Capability A)** + **Persistent, Privacy-Aware Trip Memory (Capability D)**, plus core controls from **Evaluation & Regression Harness (Capability I)** (15-case suite) and **Security & Prompt-Injection Defense (Capability J)** (untrusted-data isolation & least-privilege DB).
 * **Acceptance scenarios satisfied:** Ambiguous request clarification, untrusted place content (prompt injection), provider/model outage fallback, and personalization inspection/deletion.
 * **My role & AI tools used:** I scoped the architecture, database/security requirements, and test plan, used **Gemini** and **Antigravity** as AI coding assistants to accelerate implementation, and personally drove the integration checks, regression verification, and live API/TLS/timeout debugging against PostgreSQL, Google Maps, and OpenAI.
+
+*Note: Letter labels (Capability A, D, I, J) map directly to the project assessment's capability list.*
 
 </details>

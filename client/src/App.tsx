@@ -563,6 +563,14 @@ export function App() {
         setAiClarification(null);
         setPlanDraft(null);
         setAiFallback(res);
+        const serverPreserved =
+          'preservedDestination' in res && typeof res.preservedDestination === 'string'
+            ? res.preservedDestination.trim()
+            : '';
+        const fallbackQuery = serverPreserved || aiPrompt.trim();
+        if (fallbackQuery) {
+          setDestQuery((prev) => (prev.trim() ? prev : fallbackQuery));
+        }
         setPlannerMode('manual');
         return;
       }
