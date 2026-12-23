@@ -16,7 +16,7 @@ This project reframes AI trip planning as a **verify-before-commit workflow**: t
 
 | Metric | Measured Result |
 |---|---|
-| Automated Tests (Fixture Mode, Dec 22, 2026) | **16 / 16 PASS** in **852 ms** (`1.51s` runner total; `Vitest` + `Supertest`) |
+| Automated Tests (Fixture Mode, Dec 23, 2026) | **16 / 16 PASS** in **786 ms** (`1.37s` runner total; `Vitest` + `Supertest`) |
 | Live E2E Multi-Stop Clarification (`gpt-6-luna`, Dec 21, 2026) | **6,460 ms** elapsed (6,481 ms wall), HTTP `200`, `clarifying` |
 | Live Token Usage & Estimated Cost (Dec 21, 2026) | 1,975 input / 329 output tokens (**$0.000362** per run) |
 | Live Timeout Fallback Verification (Dec 21, 2026) | `10,003 ms` -> HTTP `503` `fallback_manual` (destination preserved) |
@@ -184,17 +184,18 @@ npm test
 
 ---
 
-<details>
-<summary><strong>Assessment Summary (Deliverable 2 — Features, Scenarios & AI Tool Disclosure)</strong></summary>
+## Deliverable 2 Summary
 
-* **Feature-to-Scenario Mapping:**
-  * **Baseline Navigation & Active Tracking:** Manual route form fallback, timezone-aware ETA, stop completion, and live GPS noise rejection + off-route (`>75m`) recalculation (`POST /api/trips/:id/location`) -> *Core navigation & active-trip tracking*.
-  * **Agentic Trip-Planning Orchestrator (Capability A):** Strict 5-tool calling, candidate clarification, versioned drafts, and `503` manual fallback -> *Ambiguous request clarification & AI timeout/outage fallback*.
-  * **Persistent, Privacy-Aware Trip Memory (Capability D):** Consent-gated allowlisted preferences, opt-in history, saved addresses, privacy summary, and atomic purge (`DELETE /api/privacy/data`) -> *Personalization control (inspect, edit, delete)*.
-  * **Evaluation & Regression Harness — Core (Capability I):** 16 automated API/DB tests (`TC-01`–`TC-16`) + anonymized `evaluation_events` telemetry -> *Repeatable regression verification*.
-  * **Security & Prompt-Injection Defense — Core (Capability J):** `<untrusted_place_data>` isolation, tool allowlist, server-minted opaque refs, CSRF/session auth, and least-privilege `hariat_app` role -> *Untrusted place content (prompt injection) & user isolation*.
-* **My role & AI tools used:** I scoped the architecture, database/security requirements, and test plan, used **Gemini** and **Antigravity** as AI coding assistants to accelerate implementation, and personally drove the integration checks, 16-test regression verification, and live API/TLS/timeout debugging against PostgreSQL, Google Maps, and OpenAI.
-
-*Note: Letter labels (Capability A, D, I, J) map directly to the project assessment's capability list.*
-
-</details>
+* **Shipped Features:**
+  * **Baseline Navigation & Active Tracking:** Manual route form fallback (bypasses LLM), timezone-aware ETA with editable stop visit times, stop completion, and live GPS noise rejection (`>150m` -> `422`) + off-route (`>75m`) recalculation (`POST /api/trips/:id/location`).
+  * **Capability A — Agentic Trip-Planning Orchestrator:** Strict 5-tool OpenAI Responses API loop (`gpt-6-luna`), server-minted opaque `originRef`/`placeRef` tokens, candidate clarification, versioned drafts, idempotent commits, and `503` manual fallback.
+  * **Capability D — Persistent, Privacy-Aware Trip Memory:** Consent-gated allowlisted preferences (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), opt-in trip history (`historyOptIn`), saved addresses, privacy summary, and atomic `Delete my data` (`DELETE /api/privacy/data`).
+  * **Core Evaluation (I) & Core Security (J):** 16 automated Vitest/Supertest regression tests (`TC-01`–`TC-16`), anonymized `evaluation_events` telemetry, `<untrusted_place_data>` prompt-injection fencing, tool allowlist, CSRF/HttpOnly session auth, and least-privilege `hariat_app` PostgreSQL role.
+* **4 Acceptance Scenarios Satisfied:**
+  1. **Ambiguous request clarification** — pauses on ambiguous destinations/stops with verified candidate options and versioned draft updates before confirmation (`TC-07`).
+  2. **10s AI timeout fallback to manual entry** — aborts in-flight AI work at deadline expiry and returns `503 fallback_manual` while preserving the user's origin/destination context (`TC-10`; verified live at `10,003 ms`).
+  3. **Untrusted place content / prompt-injection blocking** — wraps external place descriptions in `<untrusted_place_data>`, blocks unregistered tools, and prevents data leaks or destructive side effects (`TC-09`).
+  4. **Saved preference control & full data deletion** — gates preference writes on explicit consent, honors or overrides saved choices transparently, and wipes all personal data atomically via `Delete my data` (`TC-11`, `TC-12`, `TC-15`).
+* **Personal Ownership (Md Jawad Khan):** I (**Md Jawad Khan**) personally designed the system architecture, server trust boundaries, PostgreSQL schema and least-privilege role model, privacy/security controls, and 16-case verification plan; drove implementation and API/UI integration; and personally verified the 16/16 regression suite, live OpenAI/Google Maps smoke & E2E runs, OpenAI `strict: true` schema fix, and Windows TLS 1.3 troubleshooting.
+* **AI Coding Tools Used:** **Gemini** and **Antigravity** (used as AI coding assistants to accelerate implementation and documentation polish under my design, review, and verification).
+* **Review Mode Note:** **FIXTURE mode (`MAPS_MODE=fixture`, `LLM_MODE=fixture`) is the default** so reviewers can run the full app and all 16 tests with **zero API keys**. **LIVE mode (OpenAI `gpt-6-luna` + Google Maps Geocoding v4, Places New, Routes v2)** has also been verified end-to-end.

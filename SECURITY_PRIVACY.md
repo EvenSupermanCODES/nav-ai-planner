@@ -25,7 +25,7 @@ Security and privacy controls in **Nav AI Planner (`nav-ai-planner`)** are enfor
 ## 2. Data Collected
 
 * **Account & Session:** Username, salted `scrypt` password hash (`users`), and HMAC-SHA256 session token hash (`sessions`).
-* **Location & Trip State:** Short-lived opaque place/origin refs (`session_place_refs`), versioned route drafts (`trip_drafts`), active trip + stops (`trips`, `trip_stops`), and user-chosen saved addresses (`saved_addresses`). Area-level `"Near ..."` labels are shown in UI badges, history, and LLM context instead of raw street numbers.
+* **Location & Trip State:** Short-lived opaque place/origin refs (`session_place_refs`), versioned route drafts (`trip_drafts`), active trip + stops (`trips`, `trip_stops`), and user-chosen saved addresses (`saved_addresses`). Area-level `"Near ..."` labels are shown in UI badges, history, and LLM context instead of raw street numbers. **Zero raw GPS history is persisted:** live active-trip coordinates sent to `POST /api/trips/:id/location` are checked transiently in memory for accuracy (`<=150m`) and off-route (`>75m`) rerouting, never saved to a GPS breadcrumb table, and never overwrite stored trip origins (`TC-16`).
 * **Explicit Preferences:** Only user-confirmed entries from the 3-key allowlist (`coffeeChain`, `avoidTolls`, `accessibilityNeed`) plus `consent_given_at` (`preferences`).
 * **Operational & Evaluation Records:** Idempotency replay keys (`idempotency_keys`), daily provider call counts (`api_usage_counters`), and strictly anonymized diagnostics (`evaluation_events`: prompt version, latency, outcome, token counts, cost—no `user_id`, coordinates, or raw prompts).
 * **Sent to External Providers (Live Mode Only):**
@@ -36,6 +36,7 @@ Security and privacy controls in **Nav AI Planner (`nav-ai-planner`)** are enfor
 
 ## 3. Retention & TTL
 
+* **Raw GPS location stream:** **Zero retention** — active-trip GPS updates (`POST /api/trips/:id/location`) are never persisted (`TC-16`).
 * **`sessions` & `idempotency_keys`:** 24-hour TTL (`expires_at`); sessions are also deleted immediately on `POST /api/auth/logout`.
 * **`session_place_refs`:** 2-hour TTL (`expires_at`).
 * **`trip_drafts`:** 30-minute TTL (`expires_at`); expired drafts return `410`.
@@ -47,21 +48,22 @@ Security and privacy controls in **Nav AI Planner (`nav-ai-planner`)** are enfor
 
 ---
 
-## 4. Secrets Hygiene
+## 4. Secrets Hygiene & Least-Privilege Database Access
 
 * **Server-side isolation:** Privileged secrets (`OPENAI_API_KEY`, `GOOGLE_MAPS_SERVER_KEY`, `SESSION_SECRET`, `DATABASE_URL`) live exclusively in `server/.env` and are never bundled into `client/`.
+* **Least-privilege DB role (`hariat_app`):** Schema DDL is owned by `hariat_owner` (`MIGRATION_DATABASE_URL`), while the Express runtime connects exclusively as `hariat_app` (`DATABASE_URL`) with `SELECT, INSERT, UPDATE, DELETE` table grants only (no `CREATE`, `ALTER`, `DROP`, or superuser privileges).
 * **Git hygiene:** `.gitignore` blocks `.env`, `.env.*`, and `*.log`; only the blank `.env.example` template is committed.
 * **Sanitized logging:** `logSanitizedError` (`server/src/ai/llmProvider.ts`) prints single-line error summaries (`status`, `code`, `name`, truncated message) with `sk-*` keys and `Bearer` tokens redacted. Raw prompts, full provider payloads, and GPS traces are never logged.
 * **Browser Maps key scoping:** When live map tiles are enabled, `VITE_GOOGLE_MAPS_JS_KEY` is exposed to the browser by necessity and must be locked in Google Cloud Console to the exact HTTP referrer origin and Maps JavaScript API only.
 
 ---
 
-## 5. User Inspection & Deletion (`DELETE /api/privacy/data`)
+## 5. User Inspection & Deletion (`Delete my data` / `DELETE /api/privacy/data`)
 
 * **Inspect stored data:** `GET /api/privacy/summary` returns live counts of stored preferences, saved addresses, opted-in history trips, active trip status, and retention windows for the authenticated user.
-* **Explicit confirmation gate:** `DELETE /api/privacy/data` requires `{ "confirmDelete": true }`; missing or `false` returns `422`.
+* **Explicit confirmation gate:** The UI **`Delete my data`** action calls `DELETE /api/privacy/data` and requires `{ "confirmDelete": true }`; missing or `false` returns `422`.
 * **Atomic wipe:** Inside one PostgreSQL transaction, the server deletes all rows owned by `req.authUser.id` in `preferences`, `saved_addresses`, `trips` (cascading to `trip_stops`), `trip_drafts`, `session_place_refs`, and `idempotency_keys`.
-* **Post-purge state:** The user's login remains active, all summary counts drop to `0`, and strictly anonymized `evaluation_events` rows remain untouched (`TC-15`).
+* **Post-purge state & redacted eval traces:** The user's login remains active, all summary counts drop to `0`, and strictly anonymized/redacted `evaluation_events` traces (containing no `user_id`, coordinates, or raw prompts) remain untouched for aggregate regression diagnostics (`TC-15`).
 
 ---
 

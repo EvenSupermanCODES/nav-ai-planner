@@ -1,10 +1,10 @@
 # Test Log — Nav AI Planner (`nav-ai-planner`)
 
-## Measured Summary (Automated Suite: Dec 22, 2026 | Live E2E: Dec 21, 2026, Commit `7179ce1`)
+## Measured Summary (Automated Suite: Dec 23, 2026 | Live E2E: Dec 21, 2026, Commit `7179ce1`)
 
 | Check | Mode / Config | Measured Result | Status |
 |---|---|---|---|
-| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **852 ms** (`1.51s` runner total) | **PASS** |
+| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **786 ms** (`1.37s` runner total) | **PASS** |
 | **Live E2E Multi-Stop Clarification** | Live Google Maps + OpenAI (`gpt-6-luna`, `AI_TIMEOUT_MS=25000`) | HTTP `200`, `status: "clarifying"` in **6,460 ms** (**6,481 ms** wall) | **PASS** |
 | **Live Token Usage & Cost** | Live OpenAI Responses API (`store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
 | **Live Timeout Fallback** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
@@ -17,6 +17,13 @@
 ## Automated Regression Suite (`server/tests/regression.test.ts`)
 
 Every test runs against a fresh Express app instance and live PostgreSQL 16 database with full middleware enabled (CORS, rate limiting, CSRF guard, session auth) and isolated demo users (`alice`, `bob`).
+
+**Key Security, Resilience & Tracking Highlights:**
+* **`TC-05`** — Non-hallucination & ownership boundary (`p_invented` and cross-user `originRef` blocked with `400`).
+* **`TC-08`** — Multi-stop AI orchestration with bounded single transient Maps retry recovery (`retries: 1`).
+* **`TC-09`** — Untrusted place data prompt-injection blocking (`<untrusted_place_data>`, zero unregistered tools, zero leaks/mutations).
+* **`TC-10`** — AI timeout graceful degradation to manual route entry (`503 fallback_manual`, `preservedOriginRef` intact).
+* **`TC-16`** — Active-trip GPS noise rejection (`>150m` -> `422`), cross-user isolation (`404`), and off-route (`>75m`) rerouting with updated ETA & zero raw GPS persistence.
 
 | Case | Category | Expected | Actual | Pass/Fail |
 |---|---|---|---|---|
@@ -35,7 +42,7 @@ Every test runs against a fresh Express app instance and live PostgreSQL 16 data
 | **TC-13** Opt-In/Out History & Stop Complete | Edge | `historyOptIn: false` trip deleted on `/complete` (history `0`); `historyOptIn: true` updates stop (`visitDurationS: 600 -> 0`, `version: 1 -> 2`) and appears in `/trips/history`. | Opt-out returned `retainedInHistory: false` (count `0`); opt-in bumped to v2 and persisted in `/trips/history`. | **PASS** |
 | **TC-14** Saved Addresses & User Isolation | Adversarial | `alice` saves verified address (`201`), mints ref (`201`), and activates opt-in trip; `bob` sees `0` of Alice's records and gets `404` deleting her address or completing her stop. | `bob` saw `0` preferences/addresses/history and received `404` on both cross-user mutations. | **PASS** |
 | **TC-15** Privacy Purge & Telemetry | Edge | `DELETE /api/privacy/data` rejects missing/`false` `confirmDelete` (`422`); `confirmDelete: true` wipes all user tables (`summary` & `trip_drafts` = `0`) while keeping `evaluation_events`. | Returned `422` unconfirmed; `confirmDelete: true` zeroed all user counts and preserved `evaluation_events`. | **PASS** |
-| **TC-16** Active Trip — Live GPS Noise Rejection & Off-Route Recalculation | Edge | 422 on coarse GPS (>150m), 404 on cross-user, 200 on-route, 200 rerouted (>75m) with updated ETA & unchanged stored origin. | PASS | **PASS** |
+| **TC-16** Active Trip — Live GPS Noise Rejection & Off-Route Recalculation | Edge | 422 on coarse GPS (>150m), 404 on cross-user, 200 on-route, 200 rerouted (>75m) with updated ETA & unchanged stored origin. | Returned `422` on coarse GPS (`250m`), `404` on Bob's cross-user update, `200` `on_route` (`version: 1` unchanged), and `200` `rerouted` (`version: 2`, updated polyline & ETA, stored `origin_lat`/`origin_lng` unchanged). | **PASS** |
 
 ---
 

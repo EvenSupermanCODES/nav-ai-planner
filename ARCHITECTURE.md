@@ -98,12 +98,12 @@ Only **5 read/drafting tools** are registered in `server/src/ai/tools.ts`. Destr
 |---|---|---|
 | `geocode_place` | `{ query: string }` | Calls Maps adapter; stores result in `session_place_refs` and returns opaque `p_*` ref. |
 | `search_places` | `{ query: string, maxResults: integer \| null }` | Caps results server-side in Zod; wraps external text in `<untrusted_place_data>`. |
-| `compute_verified_route` | `{ originRef, destinationRef, stopRefs, avoidTolls, visitDurationS }` | Verifies every ref belongs to `req.authUser.id`; computes route via Maps adapter and timezone-aware ETA server-side. |
+| `compute_verified_route` | `{ originRef, stopRefs, destinationRef, deadlineUtc, timezone }` | Verifies every ref belongs to `req.authUser.id`; computes route via Maps adapter and timezone-aware ETA server-side. |
 | `request_clarification` | `{ question, candidateRefs }` | Validates candidate ref ownership; pauses draft in `status: "clarifying"`. |
 | `finalize_trip_draft` | `{ originRef, destinationRef, stopRefs, summary }` | Rejected (`UNVERIFIED_ROUTE`) unless `compute_verified_route` already succeeded for the exact `(originRef, stopRefs, destinationRef)` tuple in the same run. |
 
 **Schema & Reference Rules:**
-* All tool schemas declare `strict: true` and `additionalProperties: false` (optional fields use nullable union types listed in `required` to satisfy OpenAI's strict schema compiler), paired with server-side `.strict()` Zod validation.
+* All tool schemas declare `strict: true` and `additionalProperties: false` (optional fields use nullable union types listed in `required` to satisfy OpenAI's strict schema compiler). Because OpenAI's `strict: true` JSON Schema compiler rejects numeric `minimum`/`maximum` bounds (e.g., `search_places.maxResults` 1–5), those numeric bounds are enforced server-side in `.strict()` Zod schemas (`server/src/ai/tools.ts`).
 * Every GPS origin (`o_<8-hex>`) and candidate (`p_<8-hex>`) is scoped to `(user_id, ref_id)` in `session_place_refs` with a 2-hour TTL. Foreign, expired, or invented refs fail with `400` (`UNOWNED_PLACE_REF`).
 
 ---
@@ -136,12 +136,13 @@ Content-Type: application/json
 
 ```json
 {
-  "draftId": "d_104",
+  "draft": "7f6b3c10-4c92-4d3f-9b2a-2d8f0c3a4104",
   "version": 1,
+  "mode": "ai",
   "status": "clarifying",
   "promptVersion": "nav-orchestrator-v1",
   "question": "Which mall would you like to visit?",
-  "candidates": [
+  "candidateRefs": [
     { "refId": "p_31f8a201", "label": "Avalon Mall", "accessibilityStatus": "accessible" },
     { "refId": "p_9c42e110", "label": "Village Shopping Centre", "accessibilityStatus": "unknown" }
   ]
@@ -154,7 +155,7 @@ Content-Type: application/json
 Idempotency-Key: confirm-d104-v2-a91f
 
 {
-  "draftId": "d_104",
+  "draft": "7f6b3c10-4c92-4d3f-9b2a-2d8f0c3a4104",
   "version": 2,
   "confirmed": true,
   "historyOptIn": false
@@ -179,27 +180,29 @@ Idempotency-Key: confirm-d104-v2-a91f
 
 ## 7. Measured Live Latency & Cost (Dec 21, 2026)
 
-Tested against local PostgreSQL 16 + live Google Maps Platform (`geocoding_v4`, `places_new`) + live OpenAI Responses API (`gpt-6-luna`, `store: false`, `nav-orchestrator-v1`).
+Tested against local PostgreSQL 16 + live Google Maps Platform (`geocoding_v4`, `places_new`) + live OpenAI Responses API (`gpt-6-luna`, `store: false`, `nav-orchestrator-v1`). Headline live benchmarks: **6.46s** orchestrator latency, **~$0.00036/plan**, and clean **10.0s** timeout fallback to manual planning.
 
 | Run | Configuration | Measured Result |
 |---|---|---|
-| **Live E2E Multi-Stop Clarification** | `MAPS_MODE=live`, `LLM_MODE=live`, `AI_TIMEOUT_MS=25000` | HTTP `200`, `status: "clarifying"` — **6,460 ms** orchestrator (**6,481 ms** wall) |
-| **Token Usage & Estimated Cost** | `gpt-6-luna` (`(in * 0.1 + out * 0.5) / 1_000_000`) | **1,975** input / **329** output tokens — **$0.000362 USD** |
-| **Live 10s Timeout Check** | `AI_TIMEOUT_MS=10000` on multi-round live request | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` kept) |
+| **Live E2E Multi-Stop Clarification** | `MAPS_MODE=live`, `LLM_MODE=live`, `AI_TIMEOUT_MS=25000` | HTTP `200`, `status: "clarifying"` — **6.46s** (`6,460 ms` orchestrator / `6,481 ms` wall) |
+| **Token Usage & Estimated Cost** | `gpt-6-luna` (`(in * 0.1 + out * 0.5) / 1_000_000`) | **1,975** input / **329** output tokens — **~$0.00036/plan** (`$0.000362 USD`) |
+| **Live 10s Timeout Check** | `AI_TIMEOUT_MS=10000` on multi-round live request | Aborted at **10.0s** (`10,003 ms`) -> HTTP `503` `fallback_manual` (`preservedOriginRef` kept) |
 
 ---
 
-## 8. Known Weaknesses
+## 8. Known v1 Limits & Weaknesses
 
-* **Read-time TTL filtering only:** Expired rows in `sessions`, `session_place_refs`, `trip_drafts`, `saved_addresses`, `trips`, and `idempotency_keys` are filtered on reads (`expires_at > NOW()`), but physical disk cleanup needs a scheduled background SQL sweeper.
+* **Read-time expiry checks only:** Expired rows in `sessions`, `session_place_refs`, `trip_drafts`, `saved_addresses`, `trips`, and `idempotency_keys` are filtered on reads (`expires_at > NOW()`), so physical disk cleanup still needs a scheduled background SQL sweeper.
 * **In-memory rate limiting:** `express-rate-limit` (60 req/min on `/api`) uses an in-memory store; horizontal scaling requires moving it to Redis.
 * **Traffic-unaware live routing:** Live Routes API v2 currently requests `TRAFFIC_UNAWARE` durations to stay within free/low-tier API budgets.
 * **25s default AI deadline:** Raised from `10000 ms` to avoid aborting real multi-turn tool calls; teams needing a strict 10s SLA must lower `AI_TIMEOUT_MS` in `.env` and accept more manual fallbacks.
-* **Manual local DB bootstrap & TLS edge case:** PostgreSQL role and schema initialization is still manual (`docker-compose.yml` boots Postgres 16 without an auto-init script yet), and certain local VPN/virtual adapters require `NODE_OPTIONS=--tls-max-v1.2` for Node's handshake to `api.openai.com`.
+* **Manual `hariat_app` DB role setup & Windows TLS 1.3 note:** Creating the `hariat_owner` / `hariat_app` PostgreSQL roles and running `server/migrations/001_init.sql` is currently a manual one-time setup (`docker-compose.yml` boots Postgres 16 without an auto-init script yet). On Windows hosts with certain local VPN/virtual network adapters, Node's TLS 1.3 handshake to `api.openai.com` can stall; launch live runs with `NODE_OPTIONS=--tls-max-v1.2` rather than downgrading TLS in application code.
 
 ---
 
-## 9. Capability Roadmap & Priority Ranking (A–J)
+## 9. v2 Extensibility & Capability Roadmap (A–J)
+
+**v2 Extensibility:** Deferred capabilities **B–H** plug directly into the existing Express route layer, `ORCHESTRATOR_TOOLS` registry (`server/src/ai/tools.ts`), and provider-adapter interfaces (`server/src/maps/`, `server/src/ai/`) without relaxing the server trust boundary. New read/analysis tools (e.g., constraint scoring, traffic/disruption lookup, vision extraction, local RAG notes) return Zod-validated payloads wrapped in `<untrusted_place_data>` where external text is involved, operate exclusively on server-minted `originRef`/`placeRef` tokens, and still funnel every state-changing trip commit through versioned `trip_drafts` and idempotent `POST /api/trips/confirm`.
 
 > **Priority Note:** `P0`/`P1`/`P2` tiers reflect real-world user impact and trust dependencies, while letters **A–J** map to the assessment's capability list.
 
