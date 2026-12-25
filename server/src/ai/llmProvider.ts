@@ -3,9 +3,11 @@ import OpenAI from 'openai';
 import type { FunctionTool, ResponseInputItem } from 'openai/resources/responses/responses.js';
 import { config } from '../config.js';
 import { query } from '../db.js';
+import type { AccessibilityStatus } from '../maps/types.js';
 import type {
   ActivePreference,
   CandidatePlaceSummary,
+  ConfirmedSelection,
   LlmContextMeta,
   LlmConversationItem,
   LlmFunctionCall,
@@ -202,8 +204,17 @@ export const EXPLICIT_STOP_PENDING_PREFIX = '__explicit__:';
 export const DEST_PENDING_PREFIX = '__dest__:';
 export const DEST_REF_PENDING_PREFIX = '__dest_ref__:';
 export const SELECTED_REF_PENDING_PREFIX = '__selected_ref__:';
+export const CONFIRMED_SELECTION_PENDING_PREFIX = '__confirmed_sel__:';
+export const ORIGINAL_PROMPT_PENDING_PREFIX = '__orig_prompt__:';
 export const SUPPORTED_FIXTURE_PLACES_HINT =
   'Avalon Mall, Village Shopping Centre, Memorial University, Harbour View Cafe, coffee, gas, pharmacy';
+
+function normalizeConfirmedAccessibility(raw: unknown): AccessibilityStatus {
+  if (raw === 'accessible' || raw === 'limited' || raw === 'not_accessible') {
+    return raw;
+  }
+  return 'unknown';
+}
 
 export interface ParsedStopQuery {
   query: string;
@@ -229,9 +240,14 @@ export function encodePendingQueries(
   stopQueries: ParsedStopQuery[],
   unresolvedClauses: string[],
   preservedDestination?: PreservedDestination | null,
-  selectedRefIds?: string[]
+  selectedRefIds?: string[],
+  confirmedSelections?: ConfirmedSelection[],
+  originalPrompt?: string | null
 ): string[] {
   const encoded: string[] = [];
+  if (typeof originalPrompt === 'string' && originalPrompt.trim().length > 0) {
+    encoded.push(`${ORIGINAL_PROMPT_PENDING_PREFIX}${originalPrompt.trim()}`);
+  }
   if (preservedDestination) {
     if (preservedDestination.kind === 'ref' && preservedDestination.refId.trim()) {
       encoded.push(`${DEST_REF_PENDING_PREFIX}${preservedDestination.refId.trim()}`);
@@ -239,9 +255,26 @@ export function encodePendingQueries(
       encoded.push(`${DEST_PENDING_PREFIX}${preservedDestination.query.trim()}`);
     }
   }
+  const seenConfirmedRefs = new Set<string>();
+  for (const sel of confirmedSelections ?? []) {
+    const cleanRefId = sel.refId?.trim();
+    if (!cleanRefId || seenConfirmedRefs.has(cleanRefId)) continue;
+    seenConfirmedRefs.add(cleanRefId);
+    const normalized: ConfirmedSelection = {
+      refId: cleanRefId,
+      label: String(sel.label ?? cleanRefId),
+      formattedAddress: String(sel.formattedAddress ?? ''),
+      accessibilityStatus: normalizeConfirmedAccessibility(sel.accessibilityStatus),
+    };
+    encoded.push(`${CONFIRMED_SELECTION_PENDING_PREFIX}${JSON.stringify(normalized)}`);
+  }
   const seenSelectedRefs = new Set<string>();
-  for (const refId of selectedRefIds ?? []) {
-    const clean = refId.trim();
+  const allSelectedRefIds = [
+    ...(confirmedSelections ?? []).map((s) => s.refId),
+    ...(selectedRefIds ?? []),
+  ];
+  for (const refId of allSelectedRefIds) {
+    const clean = refId?.trim();
     if (!clean || seenSelectedRefs.has(clean)) continue;
     seenSelectedRefs.add(clean);
     encoded.push(`${SELECTED_REF_PENDING_PREFIX}${clean}`);
@@ -269,16 +302,43 @@ export function decodePendingQueries(rawPendingQueries: string[]): {
   unresolvedClauses: string[];
   preservedDestination: PreservedDestination | null;
   selectedRefIds: string[];
+  confirmedSelections: ConfirmedSelection[];
+  originalPrompt: string | null;
 } {
   const stopQueries: ParsedStopQuery[] = [];
   const unresolvedClauses: string[] = [];
   const selectedRefIds: string[] = [];
+  const confirmedSelections: ConfirmedSelection[] = [];
+  const seenConfirmedRefs = new Set<string>();
   let preservedDestination: PreservedDestination | null = null;
+  let originalPrompt: string | null = null;
   for (const entry of rawPendingQueries) {
     if (typeof entry !== 'string') continue;
     const trimmed = entry.trim();
     if (!trimmed) continue;
-    if (trimmed.startsWith(DEST_REF_PENDING_PREFIX)) {
+    if (trimmed.startsWith(ORIGINAL_PROMPT_PENDING_PREFIX)) {
+      const orig = trimmed.slice(ORIGINAL_PROMPT_PENDING_PREFIX.length).trim();
+      if (orig && !originalPrompt) originalPrompt = orig;
+    } else if (trimmed.startsWith(CONFIRMED_SELECTION_PENDING_PREFIX)) {
+      const rawJson = trimmed.slice(CONFIRMED_SELECTION_PENDING_PREFIX.length).trim();
+      try {
+        const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+        const refId = typeof parsed?.refId === 'string' ? parsed.refId.trim() : '';
+        if (refId && !seenConfirmedRefs.has(refId)) {
+          seenConfirmedRefs.add(refId);
+          confirmedSelections.push({
+            refId,
+            label: typeof parsed.label === 'string' ? parsed.label : refId,
+            formattedAddress:
+              typeof parsed.formattedAddress === 'string' ? parsed.formattedAddress : '',
+            accessibilityStatus: normalizeConfirmedAccessibility(parsed.accessibilityStatus),
+          });
+          if (!selectedRefIds.includes(refId)) selectedRefIds.push(refId);
+        }
+      } catch {
+        // Ignore malformed confirmed selection entry
+      }
+    } else if (trimmed.startsWith(DEST_REF_PENDING_PREFIX)) {
       const refId = trimmed.slice(DEST_REF_PENDING_PREFIX.length).trim();
       if (refId) preservedDestination = { kind: 'ref', refId };
     } else if (trimmed.startsWith(DEST_PENDING_PREFIX)) {
@@ -297,7 +357,14 @@ export function decodePendingQueries(rawPendingQueries: string[]): {
       stopQueries.push({ query: trimmed, tool: 'search_places', explicit: false });
     }
   }
-  return { stopQueries, unresolvedClauses, preservedDestination, selectedRefIds };
+  return {
+    stopQueries,
+    unresolvedClauses,
+    preservedDestination,
+    selectedRefIds,
+    confirmedSelections,
+    originalPrompt,
+  };
 }
 
 function normalizeClauseForMatch(text: string): string {
@@ -1417,6 +1484,19 @@ export class FixtureLlmProvider implements LlmProvider {
     const preferAccessible = hasActiveAccessibilityNeed(contextMeta.activePreferences);
     const resolvedStops: CandidatePlaceSummary[] = [];
     const unresolvedStopQueries: string[] = [];
+
+    // Preserve any earlier user-confirmed selections (other than the final destination/origin)
+    // so multi-turn clarification in fixture mode never drops previously chosen stops.
+    const priorConfirmed = contextMeta.priorContext?.confirmedSelections ?? [];
+    for (const sel of priorConfirmed) {
+      if (
+        sel.refId !== resolvedDestination.refId &&
+        sel.refId !== contextMeta.originRef &&
+        !resolvedStops.some((s) => s.refId === sel.refId)
+      ) {
+        resolvedStops.push(sel);
+      }
+    }
 
     for (const sq of stopQueries) {
       const candidates = history.searchByQuery.get(sq.query.toLowerCase()) ?? [];

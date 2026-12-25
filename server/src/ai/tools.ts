@@ -7,6 +7,7 @@ import { getOwnedPlaceRefs, saveVerifiedPlaces, type VerifiedPlaceRef } from '..
 import type {
   ActivePreference,
   CandidatePlaceSummary,
+  ConfirmedSelection,
   DraftPreviewPayload,
   LlmToolDefinition,
   ToolCallTelemetry,
@@ -238,6 +239,7 @@ export interface ToolExecutionContext {
   activePreferences: ActivePreference[];
   userPrompt: string;
   explicitStopQueries: Set<string>;
+  confirmedSelections?: ConfirmedSelection[];
   clarificationSelectedRefs?: Set<string>;
   clarificationSelectedLabels?: Set<string>;
   priorCandidateRefIds?: Set<string>;
@@ -277,6 +279,7 @@ export function deriveStopSelectionRationale(params: {
   activePreferences: ActivePreference[];
   userPrompt: string;
   explicitStopQueries: Set<string>;
+  confirmedSelections?: ConfirmedSelection[];
   clarificationSelectedRefs?: Set<string>;
   clarificationSelectedLabels?: Set<string>;
   priorCandidateRefIds?: Set<string>;
@@ -593,6 +596,66 @@ export async function executeToolCall(
               elapsedMs: Date.now() - startedAt,
               retries: 0,
               errorCode: 'UNOWNED_PLACE_REF',
+            },
+          };
+        }
+
+        const confirmedSelections = ctx.confirmedSelections ?? [];
+        if (confirmedSelections.length > 0) {
+          const includedRouteRefs = new Set<string>([destinationRef, ...stopRefs]);
+          const omittedConfirmed = confirmedSelections.filter(
+            (sel) => sel.refId !== originRef && !includedRouteRefs.has(sel.refId)
+          );
+          if (omittedConfirmed.length > 0) {
+            const omittedRefIds = omittedConfirmed.map((s) => s.refId);
+            const omittedDetails = omittedConfirmed
+              .map((s) => `${s.label} (${s.refId})`)
+              .join(', ');
+            return {
+              outputJson: JSON.stringify({
+                ok: false,
+                errorCode: 'MISSING_CONFIRMED_SELECTION',
+                error: `Cannot compute route because previously confirmed user selection(s) were omitted: ${omittedDetails}. You MUST include every confirmed refId (${omittedRefIds.join(', ')}) in destinationRef + stopRefs without duplicating stops, then retry compute_verified_route.`,
+                missingConfirmedRefs: omittedRefIds,
+                confirmedSelections,
+              }),
+              telemetry: {
+                round,
+                toolName,
+                outcome: 'rejected',
+                elapsedMs: Date.now() - startedAt,
+                retries: 0,
+                errorCode: 'MISSING_CONFIRMED_SELECTION',
+              },
+            };
+          }
+        }
+
+        const routeWaypoints = [...stopRefs, destinationRef];
+        const seenWaypoints = new Set<string>();
+        const duplicateWaypoints: string[] = [];
+        for (const refId of routeWaypoints) {
+          if (seenWaypoints.has(refId)) {
+            if (!duplicateWaypoints.includes(refId)) duplicateWaypoints.push(refId);
+          } else {
+            seenWaypoints.add(refId);
+          }
+        }
+        if (duplicateWaypoints.length > 0) {
+          return {
+            outputJson: JSON.stringify({
+              ok: false,
+              errorCode: 'DUPLICATE_ROUTE_REF',
+              error: `Duplicate place reference(s) in stopRefs/destinationRef: ${duplicateWaypoints.join(', ')}. Each confirmed stop or destination may appear at most once.`,
+              duplicateRefs: duplicateWaypoints,
+            }),
+            telemetry: {
+              round,
+              toolName,
+              outcome: 'rejected',
+              elapsedMs: Date.now() - startedAt,
+              retries: 0,
+              errorCode: 'DUPLICATE_ROUTE_REF',
             },
           };
         }

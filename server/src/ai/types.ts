@@ -16,6 +16,13 @@ export interface CandidatePlaceSummary {
   accessibilityStatus: AccessibilityStatus;
 }
 
+export interface ConfirmedSelection {
+  refId: string;
+  label: string;
+  formattedAddress: string;
+  accessibilityStatus: AccessibilityStatus;
+}
+
 export interface DraftPreviewPayload {
   origin: {
     refId: string;
@@ -84,6 +91,8 @@ export interface PriorClarificationContext {
   pendingQuestion?: string | null;
   candidateRefs: CandidatePlaceSummary[];
   preservedRefs?: CandidatePlaceSummary[];
+  confirmedSelections?: ConfirmedSelection[];
+  originalPrompt?: string | null;
   pendingQueries?: string[];
   selectedRefId?: string;
 }

@@ -2,6 +2,7 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
+import { decodePendingQueries } from '../src/ai/llmProvider.js';
 import { runTripOrchestrator } from '../src/ai/orchestrator.js';
 import {
   ORCHESTRATOR_TOOLS,
@@ -2497,6 +2498,476 @@ describe('Hariat Navigation AI — Server Regression Suite (Fixture + PostgreSQL
       expect(activeRes.status).toBe(200);
       expect(activeRes.body.trip.destination.label).toBe('Bowring Park');
       expect(activeRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+    }
+  });
+
+  it('TC-31 (Multi-Turn Clarification State Accumulation & Guardrail): preserves all 3 confirmed selections across 4 turns on the same draftId, rejects route omitting a confirmed refId with self-correction, and produces final route with 0 dropped/duplicated stops and intact accessibility', async () => {
+    const meRes = await alice.get('/api/auth/me');
+    const aliceUserId = meRes.body.user.id as string;
+    const originRef = await createMunOrigin(alice);
+    const sharedDraftId = '00000000-0000-4000-8000-000000000031';
+    const originalPrompt = 'Take me to the mall with coffee and then to the park';
+
+    const multiStopMapsProvider: MapsProvider = {
+      mode: 'fixture',
+      async searchPlaces(rawQuery, opts) {
+        if (/park|bowring|bannerman/i.test(rawQuery)) {
+          return [
+            {
+              placeId: 'ChIJ_bowring_park_tc31',
+              label: 'Bowring Park',
+              formattedAddress: "305 Waterford Bridge Rd, St. John's, NL A1E 1C7, Canada",
+              lat: 47.5273,
+              lng: -52.7524,
+              source: 'places_new',
+              accessibilityStatus: 'accessible',
+            },
+            {
+              placeId: 'ChIJ_bannerman_park_tc31',
+              label: 'Bannerman Park',
+              formattedAddress: "25 Bannerman Rd, St. John's, NL A1C 3M2, Canada",
+              lat: 47.5689,
+              lng: -52.7073,
+              source: 'places_new',
+              accessibilityStatus: 'accessible',
+            },
+          ];
+        }
+        return fixtureMapsProvider.searchPlaces(rawQuery, opts);
+      },
+      geocode(rawQuery) {
+        return fixtureMapsProvider.geocode(rawQuery);
+      },
+      reverseGeocode(lat, lng) {
+        return fixtureMapsProvider.reverseGeocode(lat, lng);
+      },
+      computeRoute(origin, stops, destination) {
+        return fixtureMapsProvider.computeRoute(origin, stops, destination);
+      },
+    };
+
+    // Turn 1: User asks for 3 ambiguous categories -> clarify mall first (2 verified mall candidates)
+    let t1Step = 0;
+    const turn1Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        t1Step += 1;
+        if (t1Step === 1) {
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t1_mall',
+                name: 'search_places',
+                arguments: JSON.stringify({ query: 'mall', maxResults: 3 }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        const searchOut = params.input.find(
+          (i): i is LlmFunctionCallOutput =>
+            i.type === 'function_call_output' && i.call_id === 'call_t1_mall'
+        );
+        const mallCands = (
+          JSON.parse(searchOut!.output) as { candidates: Array<{ refId: string }> }
+        ).candidates;
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_t1_clarify',
+              name: 'request_clarification',
+              arguments: JSON.stringify({
+                question: 'Which mall would you like to stop at?',
+                candidateRefs: mallCands.map((c) => c.refId),
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn1Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: originalPrompt,
+      timezone: 'America/St_Johns',
+      llmProviderOverride: turn1Llm,
+      mapsProviderOverride: multiStopMapsProvider,
+    });
+
+    expect(turn1Out.status).toBe('clarifying');
+    if (turn1Out.status !== 'clarifying') return;
+    const chosenMall = turn1Out.candidateRefs.find((c) => c.label === 'Avalon Mall');
+    expect(chosenMall).toBeDefined();
+    expect(chosenMall!.accessibilityStatus).toBe('accessible');
+
+    const decodedAfterT1 = decodePendingQueries(turn1Out.pendingQueries);
+    expect(decodedAfterT1.originalPrompt).toBe(originalPrompt);
+    expect(decodedAfterT1.confirmedSelections).toEqual([]);
+
+    // Turn 2: User clicks Choose on Place A (Avalon Mall) -> model clarifies Place B (coffee)
+    let observedTurn2Prompt = '';
+    let t2Step = 0;
+    const turn2Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        t2Step += 1;
+        if (t2Step === 1) {
+          const msg = params.input[0];
+          if (msg.type === 'message') observedTurn2Prompt = msg.content;
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t2_coffee',
+                name: 'search_places',
+                arguments: JSON.stringify({ query: 'coffee', maxResults: 3 }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        const searchOut = params.input.find(
+          (i): i is LlmFunctionCallOutput =>
+            i.type === 'function_call_output' && i.call_id === 'call_t2_coffee'
+        );
+        const coffeeCands = (
+          JSON.parse(searchOut!.output) as { candidates: Array<{ refId: string }> }
+        ).candidates;
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_t2_clarify',
+              name: 'request_clarification',
+              arguments: JSON.stringify({
+                question: 'Which coffee stop would you like?',
+                candidateRefs: coffeeCands.map((c) => c.refId),
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn2Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: `Selected ${chosenMall!.label}`,
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: sharedDraftId,
+        pendingQuestion: turn1Out.question,
+        candidateRefs: turn1Out.candidateRefs,
+        pendingQueries: turn1Out.pendingQueries,
+        selectedRefId: chosenMall!.refId,
+      },
+      llmProviderOverride: turn2Llm,
+      mapsProviderOverride: multiStopMapsProvider,
+    });
+
+    const parsedTurn2Prompt = JSON.parse(observedTurn2Prompt) as {
+      priorClarification: {
+        originalPrompt: string | null;
+        confirmedSelections: Array<{ refId: string; label: string; accessibilityStatus: string }>;
+      };
+    };
+    expect(parsedTurn2Prompt.priorClarification.originalPrompt).toBe(originalPrompt);
+    expect(parsedTurn2Prompt.priorClarification.confirmedSelections).toEqual([
+      expect.objectContaining({
+        refId: chosenMall!.refId,
+        label: 'Avalon Mall',
+        accessibilityStatus: 'accessible',
+      }),
+    ]);
+
+    expect(turn2Out.status).toBe('clarifying');
+    if (turn2Out.status !== 'clarifying') return;
+    const chosenCoffee = turn2Out.candidateRefs.find((c) => /Jumping Bean/i.test(c.label));
+    expect(chosenCoffee).toBeDefined();
+    expect(chosenCoffee!.accessibilityStatus).toBe('unknown');
+
+    const decodedAfterT2 = decodePendingQueries(turn2Out.pendingQueries);
+    expect(decodedAfterT2.originalPrompt).toBe(originalPrompt);
+    expect(decodedAfterT2.confirmedSelections.map((s) => s.refId)).toEqual([chosenMall!.refId]);
+
+    // Turn 3: User clicks Choose on Place B (Jumping Bean Coffee) on same draftId
+    // Note: turn2Out.candidateRefs ONLY contains coffee candidates (Avalon Mall was overwritten in candidate_refs_json).
+    let observedTurn3Prompt = '';
+    let t3Step = 0;
+    const turn3Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        t3Step += 1;
+        if (t3Step === 1) {
+          const msg = params.input[0];
+          if (msg.type === 'message') observedTurn3Prompt = msg.content;
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t3_park',
+                name: 'search_places',
+                arguments: JSON.stringify({ query: 'park', maxResults: 3 }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        const searchOut = params.input.find(
+          (i): i is LlmFunctionCallOutput =>
+            i.type === 'function_call_output' && i.call_id === 'call_t3_park'
+        );
+        const parkCands = (
+          JSON.parse(searchOut!.output) as { candidates: Array<{ refId: string }> }
+        ).candidates;
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_t3_clarify',
+              name: 'request_clarification',
+              arguments: JSON.stringify({
+                question: 'Which park is your final destination?',
+                candidateRefs: parkCands.map((c) => c.refId),
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn3Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: `Selected ${chosenCoffee!.label}`,
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: sharedDraftId,
+        pendingQuestion: turn2Out.question,
+        candidateRefs: turn2Out.candidateRefs,
+        pendingQueries: turn2Out.pendingQueries,
+        selectedRefId: chosenCoffee!.refId,
+      },
+      llmProviderOverride: turn3Llm,
+      mapsProviderOverride: multiStopMapsProvider,
+    });
+
+    const parsedTurn3Prompt = JSON.parse(observedTurn3Prompt) as {
+      priorClarification: {
+        originalPrompt: string | null;
+        confirmedSelections: Array<{ refId: string; label: string; accessibilityStatus: string }>;
+      };
+    };
+    expect(parsedTurn3Prompt.priorClarification.originalPrompt).toBe(originalPrompt);
+    expect(parsedTurn3Prompt.priorClarification.confirmedSelections).toEqual([
+      expect.objectContaining({
+        refId: chosenMall!.refId,
+        label: 'Avalon Mall',
+        accessibilityStatus: 'accessible',
+      }),
+      expect.objectContaining({
+        refId: chosenCoffee!.refId,
+        label: chosenCoffee!.label,
+        accessibilityStatus: 'unknown',
+      }),
+    ]);
+
+    expect(turn3Out.status).toBe('clarifying');
+    if (turn3Out.status !== 'clarifying') return;
+    const chosenPark = turn3Out.candidateRefs.find((c) => c.label === 'Bowring Park');
+    expect(chosenPark).toBeDefined();
+    expect(chosenPark!.accessibilityStatus).toBe('accessible');
+
+    const decodedAfterT3 = decodePendingQueries(turn3Out.pendingQueries);
+    expect(decodedAfterT3.originalPrompt).toBe(originalPrompt);
+    expect(decodedAfterT3.confirmedSelections.map((s) => s.refId)).toEqual([
+      chosenMall!.refId,
+      chosenCoffee!.refId,
+    ]);
+
+    // Turn 4: User clicks Choose on Place C (Bowring Park) on same draftId.
+    // Round 1 deliberately omits chosenMall (Avalon Mall) -> server-side guardrail MUST reject naming chosenMall.refId.
+    // Round 2 self-corrects with all 3 confirmed selections in original order -> succeeds & finalizes.
+    let observedTurn4Prompt = '';
+    let observedGuardrailError: Record<string, unknown> | null = null;
+    let t4Step = 0;
+
+    const turn4Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        t4Step += 1;
+        if (t4Step === 1) {
+          const msg = params.input[0];
+          if (msg.type === 'message') observedTurn4Prompt = msg.content;
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t4_bad_route',
+                name: 'compute_verified_route',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [chosenCoffee!.refId], // Deliberately omits chosenMall!
+                  destinationRef: chosenPark!.refId,
+                  deadlineUtc: null,
+                  timezone: 'America/St_Johns',
+                }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        if (t4Step === 2) {
+          const badOut = params.input.find(
+            (i): i is LlmFunctionCallOutput =>
+              i.type === 'function_call_output' && i.call_id === 'call_t4_bad_route'
+          );
+          observedGuardrailError = badOut
+            ? (JSON.parse(badOut.output) as Record<string, unknown>)
+            : null;
+
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t4_good_route',
+                name: 'compute_verified_route',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [chosenMall!.refId, chosenCoffee!.refId],
+                  destinationRef: chosenPark!.refId,
+                  deadlineUtc: null,
+                  timezone: 'America/St_Johns',
+                }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_t4_finalize',
+              name: 'finalize_trip_draft',
+              arguments: JSON.stringify({
+                originRef,
+                stopRefs: [chosenMall!.refId, chosenCoffee!.refId],
+                destinationRef: chosenPark!.refId,
+                summary:
+                  'Route to Bowring Park stopping at Avalon Mall and Jumping Bean Coffee.',
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn4Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: `Selected ${chosenPark!.label}`,
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: sharedDraftId,
+        pendingQuestion: turn3Out.question,
+        candidateRefs: turn3Out.candidateRefs,
+        pendingQueries: turn3Out.pendingQueries,
+        selectedRefId: chosenPark!.refId,
+      },
+      llmProviderOverride: turn4Llm,
+      mapsProviderOverride: multiStopMapsProvider,
+    });
+
+    // 1. All 3 confirmed selections survived across turns into Turn 4 LLM context
+    const parsedTurn4Prompt = JSON.parse(observedTurn4Prompt) as {
+      priorClarification: {
+        originalPrompt: string | null;
+        confirmedSelections: Array<{ refId: string; label: string; accessibilityStatus: string }>;
+      };
+    };
+    expect(parsedTurn4Prompt.priorClarification.originalPrompt).toBe(originalPrompt);
+    expect(parsedTurn4Prompt.priorClarification.confirmedSelections).toHaveLength(3);
+    expect(parsedTurn4Prompt.priorClarification.confirmedSelections.map((s) => s.refId)).toEqual([
+      chosenMall!.refId,
+      chosenCoffee!.refId,
+      chosenPark!.refId,
+    ]);
+
+    // 2. Omitting a previously confirmed refId was rejected with a clear tool error naming it
+    expect(observedGuardrailError).not.toBeNull();
+    expect(observedGuardrailError).toMatchObject({
+      ok: false,
+      errorCode: 'MISSING_CONFIRMED_SELECTION',
+      missingConfirmedRefs: [chosenMall!.refId],
+    });
+    expect(String(observedGuardrailError!.error)).toContain(chosenMall!.refId);
+    expect(String(observedGuardrailError!.error)).toContain('Avalon Mall');
+
+    // 3. Final verified route contains all 3 chosen places (0 dropped, 0 duplicated) with intact accessibility
+    expect(turn4Out.status).toBe('ready');
+    if (turn4Out.status === 'ready') {
+      expect(turn4Out.stopRefs).toEqual([chosenMall!.refId, chosenCoffee!.refId]);
+      expect(turn4Out.destinationRef).toBe(chosenPark!.refId);
+      expect(turn4Out.preview.stops).toHaveLength(2);
+      expect(turn4Out.preview.stops[0]).toMatchObject({
+        refId: chosenMall!.refId,
+        label: 'Avalon Mall',
+        accessibilityStatus: 'accessible',
+        selectionRationale: 'Selected by user',
+      });
+      expect(turn4Out.preview.stops[1]).toMatchObject({
+        refId: chosenCoffee!.refId,
+        label: chosenCoffee!.label,
+        accessibilityStatus: 'unknown',
+        selectionRationale: 'Selected by user',
+      });
+      expect(turn4Out.preview.destination).toMatchObject({
+        refId: chosenPark!.refId,
+        label: 'Bowring Park',
+        accessibilityStatus: 'accessible',
+      });
+
+      const allFinalRefIds = [
+        ...turn4Out.preview.stops.map((s) => s.refId),
+        turn4Out.preview.destination.refId,
+      ];
+      expect(new Set(allFinalRefIds).size).toBe(3);
+
+      // All 3 confirmed refIds remain hydrated in the orchestrator's candidate map
+      const hydratedIds = new Set(turn4Out.candidateRefs.map((c) => c.refId));
+      expect(hydratedIds.has(chosenMall!.refId)).toBe(true);
+      expect(hydratedIds.has(chosenCoffee!.refId)).toBe(true);
+      expect(hydratedIds.has(chosenPark!.refId)).toBe(true);
+
+      // Telemetry records guardrail rejection followed by successful self-correction
+      expect(
+        turn4Out.toolTelemetry.map((t) => `${t.toolName}:${t.outcome}:${t.errorCode ?? 'none'}`)
+      ).toEqual([
+        'compute_verified_route:rejected:MISSING_CONFIRMED_SELECTION',
+        'compute_verified_route:ok:none',
+        'finalize_trip_draft:ok:none',
+      ]);
     }
   });
 });

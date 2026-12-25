@@ -20,6 +20,7 @@ import {
   PROMPT_VERSION,
   type ActivePreference,
   type CandidatePlaceSummary,
+  type ConfirmedSelection,
   type LlmConversationItem,
   type LlmFunctionCall,
   type LlmUsageStats,
@@ -95,9 +96,9 @@ Strict safety and grounding rules:
 3. NEVER fabricate or downgrade accessibility details. Report the exact accessibilityStatus from verified tool outputs and priorClarification: if a place has accessibilityStatus="accessible", do NOT describe its accessibility as unknown; if accessibilityStatus="unknown", report that accessibility is unknown.
 4. Only use the 5 registered tools: geocode_place, search_places, compute_verified_route, request_clarification, finalize_trip_draft.
 5. Emit ALL independent search_places calls needed for a user prompt in a SINGLE parallel turn (do NOT issue lookups one-by-one across turns). Prefer search_places over geocode_place for landmarks, parks, libraries, malls, and POIs so accessibility metadata is preserved.
-6. NEVER re-search or re-geocode a place whose refId was already returned earlier in this session or chosen by the user during clarification (in priorClarification.selectedRef, priorClarification.previouslySelectedRefs, priorClarification.pendingDestination, or priorClarification.candidateRefs) — reuse the verified refId directly in compute_verified_route and finalize_trip_draft.
-7. NEVER silently drop or omit any destination or intermediate stop requested by the user (including chained clauses such as "and then to ..."). Every requested stop and destination MUST be verified via search_places or geocode_place. If ANY requested destination or stop is ambiguous OR returns no verified candidates from search_places/geocode_place, you MUST call request_clarification stating clearly which requested stop or destination could not be verified or needs disambiguation, rather than finalizing a partial route.
-8. When the user asks generically for a category with multiple distinct local options (e.g., "the mall", "the park", or "coffee" when no saved coffeeChain preference exists), do NOT silently narrow to a single mall or a single brand before clarifying. Surface diverse verified candidates (distinct malls, distinct parks, or distinct coffee brands/shops rather than collapsing to two branches of one chain).
+6. NEVER re-search or re-geocode a place whose refId was already returned earlier in this session or chosen by the user during clarification (in priorClarification.confirmedSelections, priorClarification.selectedRef, priorClarification.previouslySelectedRefs, priorClarification.pendingDestination, or priorClarification.candidateRefs) — reuse the verified refId directly in compute_verified_route and finalize_trip_draft.
+7. NEVER silently drop or omit any destination, intermediate stop, or user-confirmed selection from priorClarification.confirmedSelections (including chained clauses in priorClarification.originalPrompt such as "and then to ..."). Every requested stop and destination MUST be verified via search_places or geocode_place. When calling compute_verified_route, you MUST include EVERY refId from priorClarification.confirmedSelections in stopRefs + destinationRef in the order requested in priorClarification.originalPrompt (e.g., "mall with coffee and then to the park" -> mall and coffee in stopRefs, park as destinationRef), and NEVER insert duplicate stops for an already-confirmed category (e.g., do not add a second coffee shop). If ANY requested destination or stop is still ambiguous OR returns no verified candidates from search_places/geocode_place, you MUST call request_clarification rather than finalizing a partial route.
+8. When the user asks generically for a category with multiple distinct local options (e.g., "the mall", "the park", or "coffee" when no saved coffeeChain preference exists), do NOT silently narrow to a single mall or a single brand before clarifying. Surface diverse verified candidates (distinct malls, distinct parks, or distinct coffee brands/shops rather than collapsing to two branches of one chain). When MULTIPLE places or categories in a single prompt are ambiguous, clarify ONE unresolved category at a time (starting with the destination or first ambiguous slot, presenting 2-4 verified candidateRefs for THAT category only — NEVER mix multiple different categories into one flat single-select list). NEVER re-ask a category that is already resolved in priorClarification.confirmedSelections.
 9. Honor explicit active user preferences (coffeeChain, avoidTolls, accessibilityNeed) when the user makes a generic request without naming a conflicting brand or choice.
 10. Before calling finalize_trip_draft, you MUST call compute_verified_route with the exact same originRef, stopRefs, and destinationRef and receive ok=true.
 11. Keep summaries concise, factual, and grounded strictly in verified tool outputs. Briefly reflect the stop selection rationale returned by compute_verified_route without claiming a saved preference match when none is saved and without claiming an explicit request when the user picked a candidate during clarification.
@@ -122,6 +123,8 @@ function buildUserPromptMessage(params: {
   deadlineUtc: string | null;
   timezone: string;
   priorContext?: OrchestratorInput['priorContext'];
+  confirmedSelections?: ConfirmedSelection[];
+  originalPrompt?: string | null;
 }): string {
   // Never include raw GPS coordinates in the LLM prompt.
   const payload: Record<string, unknown> = {
@@ -146,6 +149,16 @@ function buildUserPromptMessage(params: {
         allKnownPriorRefs.set(c.refId, c);
       }
     }
+    for (const c of params.confirmedSelections ?? []) {
+      if (!allKnownPriorRefs.has(c.refId)) {
+        allKnownPriorRefs.set(c.refId, c);
+      }
+    }
+    for (const c of decodedPrior.confirmedSelections) {
+      if (!allKnownPriorRefs.has(c.refId)) {
+        allKnownPriorRefs.set(c.refId, c);
+      }
+    }
 
     const selectedRefSummary = params.priorContext.selectedRefId
       ? (allKnownPriorRefs.get(params.priorContext.selectedRefId) ?? null)
@@ -161,6 +174,13 @@ function buildUserPromptMessage(params: {
         accessibilityStatus: c.accessibilityStatus,
       }));
 
+    const confirmedSelectionsList = (params.confirmedSelections ?? []).map((c) => ({
+      refId: c.refId,
+      label: c.label,
+      formattedAddress: c.formattedAddress,
+      accessibilityStatus: c.accessibilityStatus,
+    }));
+
     const pendingDestinationValue = decodedPrior.preservedDestination
       ? decodedPrior.preservedDestination.kind === 'ref'
         ? (allKnownPriorRefs.get(decodedPrior.preservedDestination.refId) ??
@@ -168,7 +188,14 @@ function buildUserPromptMessage(params: {
         : decodedPrior.preservedDestination.query
       : null;
 
+    const effectiveOriginalPrompt =
+      params.originalPrompt ??
+      params.priorContext.originalPrompt ??
+      decodedPrior.originalPrompt ??
+      null;
+
     payload.priorClarification = {
+      originalPrompt: effectiveOriginalPrompt,
       pendingQuestion: params.priorContext.pendingQuestion ?? null,
       selectedRefId: params.priorContext.selectedRefId ?? null,
       selectedRef: selectedRefSummary
@@ -179,6 +206,7 @@ function buildUserPromptMessage(params: {
             accessibilityStatus: selectedRefSummary.accessibilityStatus,
           }
         : null,
+      confirmedSelections: confirmedSelectionsList,
       previouslySelectedRefs,
       candidateRefs: params.priorContext.candidateRefs.map((c) => ({
         refId: c.refId,
@@ -256,6 +284,32 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
 
   const activePreferences = await loadUserPreferences(input.userId);
 
+  const priorDecoded = decodePendingQueries(input.priorContext?.pendingQueries ?? []);
+  const initialReplyState = input.priorContext
+    ? resolveClarificationReplyState({
+        prompt: input.prompt,
+        activePreferences,
+        priorStopQueries: priorDecoded.stopQueries,
+        priorUnresolvedClauses: priorDecoded.unresolvedClauses,
+        priorDestination: priorDecoded.preservedDestination,
+        hasPriorCandidates: input.priorContext.candidateRefs.length > 0,
+        hasSelectedRefId: Boolean(input.priorContext.selectedRefId),
+      })
+    : {
+        remainingPrompt: input.prompt,
+        unresolvedClauses: [],
+        stopQueries: [],
+        preservedDestination: null,
+        droppedUnresolved: false,
+        replacedPriorState: false,
+      };
+
+  const effectiveOriginalPrompt: string | null = !input.priorContext
+    ? input.prompt.trim()
+    : initialReplyState.replacedPriorState
+      ? input.prompt.trim()
+      : (input.priorContext.originalPrompt ?? priorDecoded.originalPrompt ?? null);
+
   const candidateMap = new Map<string, CandidatePlaceSummary>();
   const priorCandidateRefIds = new Set<string>();
   for (const c of input.priorContext?.candidateRefs ?? []) {
@@ -267,30 +321,44 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
       candidateMap.set(c.refId, c);
     }
   }
+  if (!initialReplyState.replacedPriorState) {
+    for (const c of priorDecoded.confirmedSelections) {
+      if (!candidateMap.has(c.refId)) {
+        candidateMap.set(c.refId, c);
+      }
+    }
+    for (const c of input.priorContext?.confirmedSelections ?? []) {
+      if (!candidateMap.has(c.refId)) {
+        candidateMap.set(c.refId, c);
+      }
+    }
+  }
 
-  const priorDecoded = decodePendingQueries(input.priorContext?.pendingQueries ?? []);
   const explicitStopQueries = new Set<string>(
     priorDecoded.stopQueries.filter((s) => s.explicit).map((s) => s.query.toLowerCase())
   );
 
   // Hydrate origin coordinates (for hard local locationRestriction in search_places) and
-  // any previously verified refIds preserved across multi-turn clarifications.
-  const refsToHydrate: string[] = [];
+  // verify/hydrate ALL previously confirmed & selected refIds preserved across multi-turn clarifications.
+  const refsToHydrateSet = new Set<string>();
   if (!input.originCoords) {
-    refsToHydrate.push(input.originRef);
+    refsToHydrateSet.add(input.originRef);
   }
-  if (input.priorContext?.selectedRefId && !candidateMap.has(input.priorContext.selectedRefId)) {
-    refsToHydrate.push(input.priorContext.selectedRefId);
+  if (input.priorContext?.selectedRefId) {
+    refsToHydrateSet.add(input.priorContext.selectedRefId);
   }
-  if (
-    priorDecoded.preservedDestination?.kind === 'ref' &&
-    !candidateMap.has(priorDecoded.preservedDestination.refId)
-  ) {
-    refsToHydrate.push(priorDecoded.preservedDestination.refId);
-  }
-  for (const refId of priorDecoded.selectedRefIds) {
-    if (!candidateMap.has(refId)) {
-      refsToHydrate.push(refId);
+  if (!initialReplyState.replacedPriorState) {
+    if (priorDecoded.preservedDestination?.kind === 'ref') {
+      refsToHydrateSet.add(priorDecoded.preservedDestination.refId);
+    }
+    for (const refId of priorDecoded.selectedRefIds) {
+      refsToHydrateSet.add(refId);
+    }
+    for (const sel of priorDecoded.confirmedSelections) {
+      refsToHydrateSet.add(sel.refId);
+    }
+    for (const sel of input.priorContext?.confirmedSelections ?? []) {
+      refsToHydrateSet.add(sel.refId);
     }
   }
 
@@ -298,9 +366,11 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
   const hydratedPreservedRefs: CandidatePlaceSummary[] = [
     ...(input.priorContext?.preservedRefs ?? []),
   ];
+  const refsToHydrate = [...refsToHydrateSet];
+  const ownedHydrated =
+    refsToHydrate.length > 0 ? await getOwnedPlaceRefs(input.userId, refsToHydrate) : new Map();
 
   if (refsToHydrate.length > 0) {
-    const ownedHydrated = await getOwnedPlaceRefs(input.userId, refsToHydrate);
     if (!originCoords) {
       const originRow = ownedHydrated.get(input.originRef);
       if (originRow) {
@@ -311,11 +381,16 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
       if (refId === input.originRef) continue;
       const row = ownedHydrated.get(refId);
       if (!row) continue;
+      const existing = candidateMap.get(refId);
+      const effectiveAccessibility =
+        row.accessibilityStatus !== 'unknown'
+          ? row.accessibilityStatus
+          : (existing?.accessibilityStatus ?? 'unknown');
       const summary: CandidatePlaceSummary = {
         refId: row.refId,
         label: row.label,
         formattedAddress: row.formattedAddress,
-        accessibilityStatus: row.accessibilityStatus,
+        accessibilityStatus: effectiveAccessibility,
       };
       candidateMap.set(row.refId, summary);
       if (!hydratedPreservedRefs.some((p) => p.refId === row.refId)) {
@@ -324,14 +399,60 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
     }
   }
 
+  // Build append-only, deduplicated, ownership-verified confirmedSelections across all turns.
+  const confirmedSelectionsMap = new Map<string, ConfirmedSelection>();
+  const addConfirmedSelection = (sel: ConfirmedSelection | undefined) => {
+    if (!sel?.refId || confirmedSelectionsMap.has(sel.refId)) return;
+    if (!ownedHydrated.has(sel.refId)) return;
+    const hydrated = candidateMap.get(sel.refId) ?? sel;
+    confirmedSelectionsMap.set(sel.refId, {
+      refId: hydrated.refId,
+      label: hydrated.label,
+      formattedAddress: hydrated.formattedAddress,
+      accessibilityStatus:
+        hydrated.accessibilityStatus !== 'unknown'
+          ? hydrated.accessibilityStatus
+          : sel.accessibilityStatus,
+    });
+  };
+
+  if (!initialReplyState.replacedPriorState) {
+    for (const sel of priorDecoded.confirmedSelections) {
+      addConfirmedSelection(sel);
+    }
+    for (const sel of input.priorContext?.confirmedSelections ?? []) {
+      addConfirmedSelection(sel);
+    }
+    for (const refId of priorDecoded.selectedRefIds) {
+      addConfirmedSelection(candidateMap.get(refId));
+    }
+  }
+  if (input.priorContext?.selectedRefId) {
+    addConfirmedSelection(candidateMap.get(input.priorContext.selectedRefId));
+  }
+
+  const confirmedSelections: ConfirmedSelection[] = [...confirmedSelectionsMap.values()];
+  for (const sel of confirmedSelections) {
+    if (!hydratedPreservedRefs.some((p) => p.refId === sel.refId)) {
+      hydratedPreservedRefs.push(sel);
+    }
+  }
+
   const effectivePriorContext = input.priorContext
     ? {
         ...input.priorContext,
         preservedRefs: hydratedPreservedRefs,
+        confirmedSelections,
+        originalPrompt: effectiveOriginalPrompt,
       }
     : undefined;
 
-  const clarificationSelectedRefs = new Set<string>(priorDecoded.selectedRefIds);
+  const clarificationSelectedRefs = new Set<string>(
+    initialReplyState.replacedPriorState ? [] : priorDecoded.selectedRefIds
+  );
+  for (const sel of confirmedSelections) {
+    clarificationSelectedRefs.add(sel.refId);
+  }
   if (input.priorContext?.selectedRefId) {
     clarificationSelectedRefs.add(input.priorContext.selectedRefId);
   }
@@ -354,6 +475,7 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
     activePreferences,
     userPrompt: input.prompt,
     explicitStopQueries,
+    confirmedSelections,
     clarificationSelectedRefs,
     clarificationSelectedLabels,
     priorCandidateRefIds,
@@ -378,6 +500,8 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         deadlineUtc,
         timezone,
         priorContext: effectivePriorContext,
+        confirmedSelections,
+        originalPrompt: effectiveOriginalPrompt,
       }),
     },
   ];
@@ -648,24 +772,7 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         });
 
         if (ctx.terminalResult.status === 'clarifying') {
-          const replyState = input.priorContext
-            ? resolveClarificationReplyState({
-                prompt: input.prompt,
-                activePreferences,
-                priorStopQueries: priorDecoded.stopQueries,
-                priorUnresolvedClauses: priorDecoded.unresolvedClauses,
-                priorDestination: priorDecoded.preservedDestination,
-                hasPriorCandidates: input.priorContext.candidateRefs.length > 0,
-                hasSelectedRefId: Boolean(input.priorContext.selectedRefId),
-              })
-            : {
-                remainingPrompt: input.prompt,
-                unresolvedClauses: [],
-                stopQueries: [],
-                preservedDestination: null,
-                droppedUnresolved: false,
-                replacedPriorState: false,
-              };
+          const replyState = initialReplyState;
 
           const mergedStopQueries = [...replyState.stopQueries];
           const mergedUnresolved = [...replyState.unresolvedClauses];
@@ -673,8 +780,12 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
 
           if (input.priorContext?.selectedRefId) {
             // Preserve the exact verified refId (never degrade back to a geocode_place query,
-            // which would strip accessibilityStatus from Places API results).
-            preservedDest = { kind: 'ref', refId: input.priorContext.selectedRefId };
+            // which would strip accessibilityStatus from Places API results), and never overwrite
+            // an already-preserved refId on subsequent multi-turn clicks (all selections accumulate
+            // in confirmedSelections).
+            if (!preservedDest || preservedDest.kind !== 'ref') {
+              preservedDest = { kind: 'ref', refId: input.priorContext.selectedRefId };
+            }
           } else if (replyState.remainingPrompt.trim().length > 0) {
             const parsedIntent = parseFixtureIntent(replyState.remainingPrompt, activePreferences);
             for (const sq of parsedIntent.stopQueries) {
@@ -700,7 +811,9 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
             mergedStopQueries,
             mergedUnresolved,
             preservedDest,
-            [...clarificationSelectedRefs]
+            [...clarificationSelectedRefs],
+            confirmedSelections,
+            effectiveOriginalPrompt
           );
           return {
             status: 'clarifying',
