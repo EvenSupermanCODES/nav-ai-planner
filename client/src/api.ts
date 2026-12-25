@@ -52,6 +52,7 @@ export interface ResolvePlacesRequest {
   query: string;
   kind?: 'geocode' | 'search';
   maxResults?: number;
+  originRef?: string;
 }
 
 export interface ResolvePlacesResponse {

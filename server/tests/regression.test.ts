@@ -1,15 +1,28 @@
 import request from 'supertest';
 import type { Express } from 'express';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { runTripOrchestrator } from '../src/ai/orchestrator.js';
-import { ORCHESTRATOR_TOOLS, REGISTERED_TOOL_NAMES, executeToolCall, type ToolExecutionContext } from '../src/ai/tools.js';
+import {
+  ORCHESTRATOR_TOOLS,
+  REGISTERED_TOOL_NAMES,
+  deriveStopSelectionRationale,
+  executeToolCall,
+  type ToolExecutionContext,
+} from '../src/ai/tools.js';
 import type { LlmConversationItem, LlmFunctionCallOutput, LlmProvider } from '../src/ai/types.js';
 import { config } from '../src/config.js';
 import { pool, query } from '../src/db.js';
 import { fixtureMapsProvider } from '../src/maps/index.js';
+import {
+  LiveGoogleMapsProvider,
+  buildLocalViewportRectangle,
+  formatConciseAreaLabel,
+} from '../src/maps/liveGoogleProvider.js';
 import { MapsError, type MapsProvider } from '../src/maps/types.js';
+import { ST_JOHNS_DEFAULT_BIAS } from '../src/routes/places.js';
 import { computeEtaSummary, formatDistanceKm, reconcileLegDistancesKm } from '../src/services/eta.js';
+import { saveVerifiedPlaces } from '../src/services/placeRefs.js';
 
 type Agent = ReturnType<typeof request.agent>;
 
@@ -1864,5 +1877,626 @@ describe('Hariat Navigation AI — Server Regression Suite (Fixture + PostgreSQL
       'compute_verified_route:ok',
       'finalize_trip_draft:ok',
     ]);
+  });
+
+  it('TC-27 (LIVE Fix 1 — Hard Local locationRestriction Rectangle, 0-Result Fallback & City-Aware Origin Labels): sends locationRestriction.rectangle without locationBias, falls back to locationBias only on 0 results, and preserves locality in reverse-geocode labels', async () => {
+    const prevKey = config.GOOGLE_MAPS_SERVER_KEY;
+    (config as { GOOGLE_MAPS_SERVER_KEY: string }).GOOGLE_MAPS_SERVER_KEY = 'test-fake-maps-key';
+
+    const provider = new LiveGoogleMapsProvider();
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      // 1. Local query returns results on first call -> ONLY locationRestriction.rectangle, NEVER locationBias
+      fetchSpy.mockImplementationOnce(async (input, init) => {
+        fetchCalls.push({
+          url: String(input),
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null,
+        });
+        return new Response(
+          JSON.stringify({
+            places: [
+              {
+                id: 'ChIJ_avalon_live',
+                displayName: { text: 'Avalon Mall' },
+                formattedAddress: "48 Kenmount Rd, St. John's, NL A1B 1W3, Canada",
+                location: { latitude: 47.5615, longitude: -52.7539 },
+                accessibilityOptions: { wheelchairAccessibleEntrance: true },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      const localResults = await provider.searchPlaces('mall', {
+        maxResults: 4,
+        near: { lat: 47.5738, lng: -52.7351 },
+      });
+      expect(localResults).toHaveLength(1);
+      expect(localResults[0].label).toBe('Avalon Mall');
+      expect(localResults[0].accessibilityStatus).toBe('accessible');
+      expect(fetchCalls).toHaveLength(1);
+
+      const firstBody = fetchCalls[0].body!;
+      expect(firstBody.locationBias).toBeUndefined();
+      const rect = (
+        firstBody.locationRestriction as {
+          rectangle: {
+            low: { latitude: number; longitude: number };
+            high: { latitude: number; longitude: number };
+          };
+        }
+      ).rectangle;
+      expect(rect).toBeDefined();
+      expect(rect.low.latitude).toBeGreaterThanOrEqual(-90);
+      expect(rect.high.latitude).toBeLessThanOrEqual(90);
+      expect(rect.low.longitude).toBeGreaterThanOrEqual(-180);
+      expect(rect.high.longitude).toBeLessThanOrEqual(180);
+      expect(rect.low.latitude).toBeLessThan(47.5738);
+      expect(rect.high.latitude).toBeGreaterThan(47.5738);
+      expect(rect.low.longitude).toBeLessThan(-52.7351);
+      expect(rect.high.longitude).toBeGreaterThan(-52.7351);
+      expect(rect.high.latitude - rect.low.latitude).toBeCloseTo((35 * 2) / 111.32, 2);
+
+      // Verify clamping near polar/antimeridian edges
+      const extremeRect = buildLocalViewportRectangle({ lat: 89.9, lng: -179.9 }, 35);
+      expect(extremeRect.high.latitude).toBeLessThanOrEqual(90);
+      expect(extremeRect.low.longitude).toBeGreaterThanOrEqual(-180);
+
+      // 2. Out-of-town query returns 0 locally -> retries ONCE with locationBias ONLY (no locationRestriction)
+      fetchCalls.length = 0;
+      fetchSpy
+        .mockImplementationOnce(async (input, init) => {
+          fetchCalls.push({
+            url: String(input),
+            body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null,
+          });
+          return new Response(JSON.stringify({ places: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        })
+        .mockImplementationOnce(async (input, init) => {
+          fetchCalls.push({
+            url: String(input),
+            body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null,
+          });
+          return new Response(
+            JSON.stringify({
+              places: [
+                {
+                  id: 'ChIJ_cn_tower',
+                  displayName: { text: 'CN Tower' },
+                  formattedAddress: '290 Bremner Blvd, Toronto, ON M5V 3L9, Canada',
+                  location: { latitude: 43.6426, longitude: -79.3871 },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        });
+
+      const distantResults = await provider.searchPlaces('CN Tower Toronto', {
+        maxResults: 3,
+        near: { lat: 47.5738, lng: -52.7351 },
+      });
+      expect(distantResults).toHaveLength(1);
+      expect(distantResults[0].label).toBe('CN Tower');
+      expect(fetchCalls).toHaveLength(2);
+      expect(fetchCalls[0].body!.locationRestriction).toBeDefined();
+      expect(fetchCalls[0].body!.locationBias).toBeUndefined();
+      expect(fetchCalls[1].body!.locationBias).toBeDefined();
+      expect(fetchCalls[1].body!.locationRestriction).toBeUndefined();
+
+      // 3. Reverse-geocode labels always include city/locality without raw coordinates
+      expect(
+        formatConciseAreaLabel("Earth Sciences, 9 Arctic Ave, St. John's, NL A1B 3X5, Canada")
+      ).toBe("Near Earth Sciences, Arctic Ave, St. John's");
+      expect(
+        formatConciseAreaLabel("230 Elizabeth Ave, St. John's, NL A1C 5S7, Canada", "St. John's")
+      ).toBe("Near Elizabeth Ave, St. John's");
+
+      fetchSpy.mockImplementationOnce(async () => {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                formattedAddress: "Earth Sciences, 9 Arctic Ave, St. John's, NL A1B 3X5, Canada",
+                addressComponents: [
+                  { longText: "St. John's", shortText: "St. John's", types: ['locality', 'political'] },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+      const revLabel = await provider.reverseGeocode(47.5738, -52.7351);
+      expect(revLabel).toBe("Near Earth Sciences, Arctic Ave, St. John's");
+    } finally {
+      fetchSpy.mockRestore();
+      (config as { GOOGLE_MAPS_SERVER_KEY: string }).GOOGLE_MAPS_SERVER_KEY = prevKey;
+    }
+  });
+
+  it('TC-28 (LIVE Fix 2 — Manual Origin Search Uses Places Text Search): /api/places/resolve calls searchPlaces (never address-only geocode), uses St. John\'s bias fallback when no origin is set, and uses local origin restriction once origin exists', async () => {
+    const searchSpy = vi.spyOn(fixtureMapsProvider, 'searchPlaces');
+    const geocodeSpy = vi.spyOn(fixtureMapsProvider, 'geocode');
+
+    try {
+      // 1. Before any GPS origin is set -> uses searchPlaces with St. John's biasOnly fallback (even if kind="geocode")
+      const noOriginRes = await alice.post('/api/places/resolve').send({
+        query: 'Memorial University',
+        kind: 'geocode',
+        maxResults: 5,
+      });
+      expect(noOriginRes.status).toBe(200);
+      expect(noOriginRes.body.candidates.length).toBeGreaterThanOrEqual(1);
+      expect(noOriginRes.body.candidates[0].label).toMatch(/Memorial University/i);
+      expect(geocodeSpy).not.toHaveBeenCalled();
+      expect(searchSpy).toHaveBeenCalledWith('Memorial University', {
+        maxResults: 5,
+        near: ST_JOHNS_DEFAULT_BIAS,
+        biasOnly: true,
+      });
+
+      searchSpy.mockClear();
+
+      // 2. Once GPS origin exists -> uses active origin coords without biasOnly (enables hard locationRestriction in LIVE mode)
+      const originRef = await createMunOrigin(alice);
+      const withOriginRes = await alice.post('/api/places/resolve').send({
+        query: 'Avalon Mall',
+        kind: 'search',
+        maxResults: 5,
+        originRef,
+      });
+      expect(withOriginRes.status).toBe(200);
+      expect(withOriginRes.body.candidates[0].label).toBe('Avalon Mall');
+      expect(geocodeSpy).not.toHaveBeenCalled();
+      expect(searchSpy).toHaveBeenCalledWith('Avalon Mall', {
+        maxResults: 5,
+        near: { lat: MUN_COORDS.lat, lng: MUN_COORDS.lng },
+      });
+    } finally {
+      searchSpy.mockRestore();
+      geocodeSpy.mockRestore();
+    }
+  });
+
+  it('TC-29 (LIVE Fix 3 — Honest Stop Rationale on Clarification Click vs Explicit Prompt): returns "Selected by user" when generic coffee is picked via clarification click, while preserving "Matched explicit request" for explicit prompt brands', async () => {
+    const originPlace = {
+      refId: 'o_mun',
+      placeId: 'gps_mun',
+      source: 'gps' as const,
+      label: "Near Earth Sciences, Arctic Ave, St. John's",
+      formattedAddress: 'Browser GPS Origin',
+      lat: 47.5738,
+      lng: -52.7351,
+      accessibilityStatus: 'unknown' as const,
+      untrustedSummary: null,
+    };
+    const starbucksPlace = {
+      refId: 'p_sbux1',
+      placeId: 'ChIJ_starbucks_avalon',
+      source: 'places_new' as const,
+      label: 'Starbucks (Avalon Mall)',
+      formattedAddress: "48 Kenmount Rd, St. John's, NL",
+      lat: 47.5612,
+      lng: -52.7533,
+      accessibilityStatus: 'accessible' as const,
+      untrustedSummary: null,
+    };
+    const destPlace = {
+      refId: 'p_park1',
+      placeId: 'ChIJ_bowring_park',
+      source: 'places_new' as const,
+      label: 'Bowring Park',
+      formattedAddress: "305 Waterford Bridge Rd, St. John's, NL",
+      lat: 47.5273,
+      lng: -52.7524,
+      accessibilityStatus: 'accessible' as const,
+      untrustedSummary: null,
+    };
+
+    // 1. Generic "coffee" resolved via clarification click -> MUST be "Selected by user"
+    const clickRationale = deriveStopSelectionRationale({
+      stop: starbucksPlace,
+      origin: originPlace,
+      destination: destPlace,
+      activePreferences: [],
+      userPrompt: 'Selected Starbucks (Avalon Mall)',
+      explicitStopQueries: new Set(),
+      clarificationSelectedRefs: new Set([starbucksPlace.refId]),
+      clarificationSelectedLabels: new Set([starbucksPlace.label.toLowerCase()]),
+      priorCandidateRefIds: new Set([starbucksPlace.refId]),
+      isClarificationFollowUp: true,
+    });
+    expect(clickRationale).toBe('Selected by user');
+
+    // 2. Explicit brand typed in original prompt -> MUST remain "Matched explicit request"
+    const explicitRationale = deriveStopSelectionRationale({
+      stop: starbucksPlace,
+      origin: originPlace,
+      destination: destPlace,
+      activePreferences: [],
+      userPrompt: 'Take me to Bowring Park with Starbucks',
+      explicitStopQueries: new Set(),
+      isClarificationFollowUp: false,
+    });
+    expect(explicitRationale).toBe('Matched explicit request');
+
+    // 3. Explicit brand from Turn 1 preserved into Turn 2 clarification follow-up -> "Matched explicit request"
+    const explicitPriorRationale = deriveStopSelectionRationale({
+      stop: starbucksPlace,
+      origin: originPlace,
+      destination: destPlace,
+      activePreferences: [],
+      userPrompt: 'Selected Bowring Park',
+      explicitStopQueries: new Set(['starbucks']),
+      clarificationSelectedRefs: new Set([destPlace.refId]),
+      isClarificationFollowUp: true,
+      searchContext: {
+        query: 'Starbucks',
+        candidateCoords: [{ refId: starbucksPlace.refId, lat: starbucksPlace.lat, lng: starbucksPlace.lng }],
+      },
+    });
+    expect(explicitPriorRationale).toBe('Matched explicit request');
+
+    // 4. End-to-end orchestrator check when clicking Starbucks during clarification
+    const meRes = await alice.get('/api/auth/me');
+    const aliceUserId = meRes.body.user.id as string;
+    const originRef = await createMunOrigin(alice);
+    const [savedSbux, savedMall] = await saveVerifiedPlaces(aliceUserId, [
+      {
+        placeId: 'fix_starbucks_avalon',
+        label: 'Starbucks (Avalon Mall)',
+        formattedAddress: "48 Kenmount Rd, St. John's, NL",
+        lat: 47.5612,
+        lng: -52.7533,
+        source: 'places_new',
+        accessibilityStatus: 'accessible',
+      },
+      {
+        placeId: 'fix_avalon_mall',
+        label: 'Avalon Mall',
+        formattedAddress: "48 Kenmount Rd, St. John's, NL",
+        lat: 47.5615,
+        lng: -52.7539,
+        source: 'places_new',
+        accessibilityStatus: 'accessible',
+      },
+    ]);
+
+    let turn = 0;
+    const stubLlm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn() {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_route_sbux',
+                name: 'compute_verified_route',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [savedSbux.refId],
+                  destinationRef: savedMall.refId,
+                  deadlineUtc: null,
+                  timezone: 'America/St_Johns',
+                }),
+              },
+              {
+                type: 'function_call',
+                call_id: 'call_fin_sbux',
+                name: 'finalize_trip_draft',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [savedSbux.refId],
+                  destinationRef: savedMall.refId,
+                  summary: 'Route to Avalon Mall stopping at Starbucks (Selected by user).',
+                }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+        throw new Error(`Unexpected extra turn ${turn}`);
+      },
+    };
+
+    const orchRes = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: 'Selected Starbucks (Avalon Mall)',
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: '00000000-0000-4000-8000-000000000029',
+        pendingQuestion: 'Which coffee stop would you like?',
+        selectedRefId: savedSbux.refId,
+        candidateRefs: [
+          {
+            refId: savedSbux.refId,
+            label: savedSbux.label,
+            formattedAddress: savedSbux.formattedAddress,
+            accessibilityStatus: savedSbux.accessibilityStatus,
+          },
+        ],
+        pendingQueries: [`__dest_ref__:${savedMall.refId}`],
+      },
+      llmProviderOverride: stubLlm,
+      mapsProviderOverride: fixtureMapsProvider,
+    });
+
+    expect(orchRes.status).toBe('ready');
+    if (orchRes.status === 'ready') {
+      expect(orchRes.preview.stops[0].selectionRationale).toBe('Selected by user');
+    }
+  });
+
+  it('TC-30 (LIVE Fix 4 — Bowring Park Accessibility Preserved): preserves accessibilityStatus="accessible" from search/clarification through re-geocode protection, multi-turn clarification, Route Preview, and Active Trip', async () => {
+    const meRes = await alice.get('/api/auth/me');
+    const aliceUserId = meRes.body.user.id as string;
+    const originRef = await createMunOrigin(alice);
+
+    // Custom MapsProvider replicating LIVE Google behavior:
+    // - searchPlaces("park") returns Bowring Park with accessibilityStatus="accessible"
+    // - geocode("Bowring Park") returns street-address placeId with accessibilityStatus="unknown"
+    const bowringMapsProvider: MapsProvider = {
+      mode: 'fixture',
+      async searchPlaces(rawQuery, opts) {
+        if (/park|bowring/i.test(rawQuery)) {
+          return [
+            {
+              placeId: 'ChIJ_bowring_park_poi',
+              label: 'Bowring Park',
+              formattedAddress: "305 Waterford Bridge Rd, St. John's, NL A1E 1C7, Canada",
+              lat: 47.5273,
+              lng: -52.7524,
+              source: 'places_new',
+              accessibilityStatus: 'accessible',
+            },
+          ];
+        }
+        return fixtureMapsProvider.searchPlaces(rawQuery, opts);
+      },
+      async geocode(rawQuery) {
+        if (/bowring/i.test(rawQuery)) {
+          return [
+            {
+              placeId: 'ChIJ_bowring_street_addr',
+              label: '305 Waterford Bridge Rd',
+              formattedAddress: "305 Waterford Bridge Rd, St. John's, NL A1E 1C7, Canada",
+              lat: 47.5274,
+              lng: -52.7525,
+              source: 'geocoding_v4',
+              accessibilityStatus: 'unknown',
+            },
+          ];
+        }
+        return fixtureMapsProvider.geocode(rawQuery);
+      },
+      reverseGeocode(lat, lng) {
+        return fixtureMapsProvider.reverseGeocode(lat, lng);
+      },
+      computeRoute(origin, stops, destination) {
+        return fixtureMapsProvider.computeRoute(origin, stops, destination);
+      },
+    };
+
+    // 1. Verify searchPlaces saves Bowring Park as 'accessible', and a subsequent geocode_place
+    //    returning 'unknown' for the same address cannot downgrade it to 'unknown'.
+    const [initialBowring] = await saveVerifiedPlaces(
+      aliceUserId,
+      await bowringMapsProvider.searchPlaces('park', { maxResults: 3 })
+    );
+    expect(initialBowring.accessibilityStatus).toBe('accessible');
+
+    const [reGeocodedBowring] = await saveVerifiedPlaces(
+      aliceUserId,
+      await bowringMapsProvider.geocode('Bowring Park')
+    );
+    expect(reGeocodedBowring.accessibilityStatus).toBe('accessible');
+
+    // 2. Multi-turn clarification: user picks Bowring Park (selectedRefId), Turn 2 still clarifies coffee
+    //    -> MUST preserve exact refId via __dest_ref__:<refId> (NOT degrade to geocode_place query)
+    const [coffeeCand] = await saveVerifiedPlaces(
+      aliceUserId,
+      await fixtureMapsProvider.searchPlaces('Tim Hortons', { maxResults: 1 })
+    );
+
+    const turn2Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn() {
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_clarify_coffee',
+              name: 'request_clarification',
+              arguments: JSON.stringify({
+                question: 'Which coffee stop would you like?',
+                candidateRefs: [coffeeCand.refId],
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn2Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: 'Selected Bowring Park',
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: '00000000-0000-4000-8000-000000000030',
+        pendingQuestion: 'Which park did you mean?',
+        selectedRefId: initialBowring.refId,
+        candidateRefs: [
+          {
+            refId: initialBowring.refId,
+            label: initialBowring.label,
+            formattedAddress: initialBowring.formattedAddress,
+            accessibilityStatus: initialBowring.accessibilityStatus,
+          },
+        ],
+        pendingQueries: ['coffee'],
+      },
+      llmProviderOverride: turn2Llm,
+      mapsProviderOverride: bowringMapsProvider,
+    });
+
+    expect(turn2Out.status).toBe('clarifying');
+    if (turn2Out.status === 'clarifying') {
+      expect(turn2Out.pendingQueries).toContain(`__dest_ref__:${initialBowring.refId}`);
+      expect(turn2Out.pendingQueries).not.toContain('__dest__:Bowring Park');
+    }
+
+    // 3. Turn 3: user selects coffee -> orchestrator hydrates Bowring Park's verified ref with
+    //    accessibilityStatus="accessible" and compute_verified_route echoes destination.accessibilityStatus
+    let observedTurn3Prompt = '';
+    let observedRouteOutput: Record<string, unknown> | null = null;
+    let t3Step = 0;
+
+    const turn3Llm: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        t3Step += 1;
+        if (t3Step === 1) {
+          const firstMsg = params.input[0];
+          if (firstMsg.type === 'message') {
+            observedTurn3Prompt = firstMsg.content;
+          }
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_t3_route',
+                name: 'compute_verified_route',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [coffeeCand.refId],
+                  destinationRef: initialBowring.refId,
+                  deadlineUtc: null,
+                  timezone: 'America/St_Johns',
+                }),
+              },
+            ],
+            textOutput: '',
+            usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+          };
+        }
+
+        const routeOutItem = params.input.find(
+          (i): i is LlmFunctionCallOutput =>
+            i.type === 'function_call_output' && i.call_id === 'call_t3_route'
+        );
+        observedRouteOutput = routeOutItem ? (JSON.parse(routeOutItem.output) as Record<string, unknown>) : null;
+
+        return {
+          functionCalls: [
+            {
+              type: 'function_call',
+              call_id: 'call_t3_fin',
+              name: 'finalize_trip_draft',
+              arguments: JSON.stringify({
+                originRef,
+                stopRefs: [coffeeCand.refId],
+                destinationRef: initialBowring.refId,
+                summary: 'Route to Bowring Park (accessible) with Tim Hortons stop.',
+              }),
+            },
+          ],
+          textOutput: '',
+          usage: { inputTokens: 10, outputTokens: 10, estimatedCostUsd: 0 },
+        };
+      },
+    };
+
+    const turn3Out = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: "Near Earth Sciences, Arctic Ave, St. John's",
+      prompt: `Selected ${coffeeCand.label}`,
+      timezone: 'America/St_Johns',
+      priorContext: {
+        draftId: '00000000-0000-4000-8000-000000000030',
+        pendingQuestion: 'Which coffee stop would you like?',
+        selectedRefId: coffeeCand.refId,
+        candidateRefs: [
+          {
+            refId: coffeeCand.refId,
+            label: coffeeCand.label,
+            formattedAddress: coffeeCand.formattedAddress,
+            accessibilityStatus: coffeeCand.accessibilityStatus,
+          },
+        ],
+        pendingQueries: turn2Out.status === 'clarifying' ? turn2Out.pendingQueries : [],
+      },
+      llmProviderOverride: turn3Llm,
+      mapsProviderOverride: bowringMapsProvider,
+    });
+
+    const parsedTurn3Prompt = JSON.parse(observedTurn3Prompt) as {
+      priorClarification: {
+        pendingDestination: { refId: string; label: string; accessibilityStatus: string };
+      };
+    };
+    expect(parsedTurn3Prompt.priorClarification.pendingDestination).toMatchObject({
+      refId: initialBowring.refId,
+      label: 'Bowring Park',
+      accessibilityStatus: 'accessible',
+    });
+    expect(observedRouteOutput).toMatchObject({
+      ok: true,
+      destination: {
+        refId: initialBowring.refId,
+        label: 'Bowring Park',
+        accessibilityStatus: 'accessible',
+      },
+    });
+
+    expect(turn3Out.status).toBe('ready');
+    if (turn3Out.status === 'ready') {
+      expect(turn3Out.preview.destination.label).toBe('Bowring Park');
+      expect(turn3Out.preview.destination.accessibilityStatus).toBe('accessible');
+
+      // 4. Confirm into Active Trip via HTTP and verify Active Trip keeps accessibilityStatus="accessible"
+      const manualPlan = await alice.post('/api/trips/plan').send({
+        mode: 'manual',
+        originRef,
+        stops: [{ refId: coffeeCand.refId, visitMinutes: 10 }],
+        destinationRef: initialBowring.refId,
+        timezone: 'America/St_Johns',
+      });
+      expect(manualPlan.status).toBe(200);
+      expect(manualPlan.body.preview.destination.accessibilityStatus).toBe('accessible');
+
+      const confirmRes = await alice
+        .post('/api/trips/confirm')
+        .set('Idempotency-Key', 'tc30-bowring-confirm-001')
+        .send({
+          draft: manualPlan.body.draft,
+          version: manualPlan.body.version,
+          confirmed: true,
+          historyOptIn: false,
+        });
+      expect(confirmRes.status).toBe(201);
+      expect(confirmRes.body.preview.destination.accessibilityStatus).toBe('accessible');
+
+      const activeRes = await alice.get('/api/trips/active');
+      expect(activeRes.status).toBe(200);
+      expect(activeRes.body.trip.destination.label).toBe('Bowring Park');
+      expect(activeRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+    }
   });
 });

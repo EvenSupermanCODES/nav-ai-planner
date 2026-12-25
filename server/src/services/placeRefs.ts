@@ -1,6 +1,7 @@
 export type PlaceRefMap = Map<string, VerifiedPlaceRef>;
 import { randomBytes } from 'node:crypto';
 import { query } from '../db.js';
+import { haversineMeters } from '../maps/fixtureProvider.js';
 import type { AccessibilityStatus, PlaceCandidate, PlaceSource } from '../maps/types.js';
 
 export interface VerifiedPlaceRef {
@@ -51,6 +52,19 @@ export async function saveGpsOrigin(
   };
 }
 
+function normalizePlaceText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function addressPrimarySegment(formattedAddress: string): string {
+  const first = formattedAddress.split(',')[0] ?? formattedAddress;
+  return normalizePlaceText(first);
+}
+
 export async function saveVerifiedPlaces(
   userId: string,
   candidates: PlaceCandidate[]
@@ -58,8 +72,78 @@ export async function saveVerifiedPlaces(
   const expiresAt = new Date(Date.now() + REF_TTL_MS).toISOString();
   const saved: VerifiedPlaceRef[] = [];
 
+  // Preserve known accessibility statuses already verified for this user in the active session
+  // so a subsequent re-search or geocode_place call cannot downgrade 'accessible' -> 'unknown'.
+  let knownRefs: Array<{
+    place_id: string;
+    label: string;
+    formatted_address: string | null;
+    lat: number;
+    lng: number;
+    accessibility_status: AccessibilityStatus;
+  }> = [];
+
+  if (candidates.some((c) => c.accessibilityStatus === 'unknown')) {
+    const existingRes = await query<{
+      place_id: string;
+      label: string;
+      formatted_address: string | null;
+      lat: number;
+      lng: number;
+      accessibility_status: AccessibilityStatus;
+    }>(
+      `SELECT place_id, label, formatted_address, lat, lng, accessibility_status
+       FROM session_place_refs
+       WHERE user_id = $1 AND expires_at > NOW() AND accessibility_status <> 'unknown'
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    knownRefs = existingRes.rows;
+  }
+
+  const resolveEffectiveAccessibility = (c: PlaceCandidate): AccessibilityStatus => {
+    if (c.accessibilityStatus !== 'unknown' || knownRefs.length === 0) {
+      return c.accessibilityStatus;
+    }
+
+    const byPlaceId = knownRefs.find((r) => r.place_id === c.placeId);
+    if (byPlaceId) {
+      return byPlaceId.accessibility_status;
+    }
+
+    const candLabel = normalizePlaceText(c.label);
+    const candAddrSeg = addressPrimarySegment(c.formattedAddress);
+    const candAddrNorm = normalizePlaceText(c.formattedAddress);
+
+    for (const row of knownRefs) {
+      if (haversineMeters({ lat: row.lat, lng: row.lng }, { lat: c.lat, lng: c.lng }) > 500) {
+        continue;
+      }
+      const rowLabel = normalizePlaceText(row.label);
+      const rowAddrSeg = addressPrimarySegment(row.formatted_address ?? '');
+      const rowAddrNorm = normalizePlaceText(row.formatted_address ?? '');
+
+      const labelMatches = candLabel.length >= 3 && rowLabel === candLabel;
+      const addrSegMatches =
+        candAddrSeg.length >= 6 &&
+        rowAddrSeg.length >= 6 &&
+        (rowAddrSeg === candAddrSeg ||
+          rowAddrNorm.includes(candAddrSeg) ||
+          candAddrNorm.includes(rowAddrSeg));
+      const labelMatchesAddr =
+        candLabel.length >= 6 && rowAddrSeg.length >= 6 && candLabel === rowAddrSeg;
+
+      if (labelMatches || addrSegMatches || labelMatchesAddr) {
+        return row.accessibility_status;
+      }
+    }
+
+    return c.accessibilityStatus;
+  };
+
   for (const c of candidates) {
     const refId = makeRefId('p');
+    const effectiveAccessibility = resolveEffectiveAccessibility(c);
     await query(
       `INSERT INTO session_place_refs
          (user_id, ref_id, place_id, source, label, formatted_address, lat, lng, accessibility_status, untrusted_summary, expires_at)
@@ -73,7 +157,7 @@ export async function saveVerifiedPlaces(
         c.formattedAddress,
         c.lat,
         c.lng,
-        c.accessibilityStatus,
+        effectiveAccessibility,
         c.untrustedSummary ?? null,
         expiresAt,
       ]
@@ -86,7 +170,7 @@ export async function saveVerifiedPlaces(
       formattedAddress: c.formattedAddress,
       lat: c.lat,
       lng: c.lng,
-      accessibilityStatus: c.accessibilityStatus,
+      accessibilityStatus: effectiveAccessibility,
       untrustedSummary: c.untrustedSummary ?? null,
     });
   }

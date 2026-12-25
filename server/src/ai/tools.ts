@@ -230,6 +230,7 @@ export interface StopSearchContext {
 export interface ToolExecutionContext {
   userId: string;
   originRef: string;
+  originCoords?: { lat: number; lng: number };
   defaultTimezone: string;
   defaultDeadlineUtc: string | null;
   deadlineMs: number;
@@ -237,6 +238,10 @@ export interface ToolExecutionContext {
   activePreferences: ActivePreference[];
   userPrompt: string;
   explicitStopQueries: Set<string>;
+  clarificationSelectedRefs?: Set<string>;
+  clarificationSelectedLabels?: Set<string>;
+  priorCandidateRefIds?: Set<string>;
+  isClarificationFollowUp?: boolean;
   searchContextByRef: Map<string, StopSearchContext>;
   candidateMap: Map<string, CandidatePlaceSummary>;
   verifiedRoutes: Map<string, DraftPreviewPayload>;
@@ -265,27 +270,63 @@ function hasActiveAccessibilityPref(activePreferences: ActivePreference[]): bool
   return val.length > 0 && val !== 'none' && val !== 'false' && val !== 'no';
 }
 
-function deriveStopSelectionRationale(params: {
+export function deriveStopSelectionRationale(params: {
   stop: VerifiedPlaceRef;
   origin: VerifiedPlaceRef;
   destination: VerifiedPlaceRef;
   activePreferences: ActivePreference[];
   userPrompt: string;
   explicitStopQueries: Set<string>;
+  clarificationSelectedRefs?: Set<string>;
+  clarificationSelectedLabels?: Set<string>;
+  priorCandidateRefIds?: Set<string>;
+  isClarificationFollowUp?: boolean;
   searchContext?: StopSearchContext;
 }): string {
-  const { stop, origin, destination, activePreferences, userPrompt, explicitStopQueries, searchContext } =
-    params;
+  const {
+    stop,
+    origin,
+    destination,
+    activePreferences,
+    userPrompt,
+    explicitStopQueries,
+    clarificationSelectedRefs,
+    clarificationSelectedLabels,
+    priorCandidateRefIds,
+    isClarificationFollowUp,
+    searchContext,
+  } = params;
 
-  const isExplicitInPrompt = EXPLICIT_BRAND_MATCHERS.some(
-    ({ promptPattern, labelPattern }) =>
-      promptPattern.test(userPrompt) && labelPattern.test(stop.label)
-  );
   const isExplicitFromPrior = Boolean(
     searchContext && explicitStopQueries.has(searchContext.query.toLowerCase())
   );
 
-  if (isExplicitInPrompt || isExplicitFromPrior) {
+  if (isExplicitFromPrior) {
+    return 'Matched explicit request';
+  }
+
+  const isClarificationClick = Boolean(
+    isClarificationFollowUp && /^Selected\s+/i.test(userPrompt.trim())
+  );
+  const wasSelectedViaClarification =
+    Boolean(clarificationSelectedRefs?.has(stop.refId)) ||
+    Boolean(
+      isClarificationClick && clarificationSelectedLabels?.has(stop.label.trim().toLowerCase())
+    ) ||
+    Boolean(isClarificationFollowUp && priorCandidateRefIds?.has(stop.refId));
+
+  if (wasSelectedViaClarification) {
+    return 'Selected by user';
+  }
+
+  const isExplicitInPrompt =
+    !isClarificationClick &&
+    EXPLICIT_BRAND_MATCHERS.some(
+      ({ promptPattern, labelPattern }) =>
+        promptPattern.test(userPrompt) && labelPattern.test(stop.label)
+    );
+
+  if (isExplicitInPrompt) {
     return 'Matched explicit request';
   }
 
@@ -462,7 +503,11 @@ export async function executeToolCall(
 
         const cappedMaxResults = Math.min(MAX_AI_SEARCH_RESULTS, parsed.data.maxResults);
         const { result: rawCandidates, retries } = await withSingleTransientRetry(
-          () => ctx.maps.searchPlaces(parsed.data.query, { maxResults: cappedMaxResults }),
+          () =>
+            ctx.maps.searchPlaces(parsed.data.query, {
+              maxResults: cappedMaxResults,
+              ...(ctx.originCoords ? { near: ctx.originCoords } : {}),
+            }),
           ctx.deadlineMs
         );
         if (retries > 0) ctx.hadRetryRecovery = true;
@@ -611,6 +656,10 @@ export async function executeToolCall(
             activePreferences: ctx.activePreferences,
             userPrompt: ctx.userPrompt,
             explicitStopQueries: ctx.explicitStopQueries,
+            clarificationSelectedRefs: ctx.clarificationSelectedRefs,
+            clarificationSelectedLabels: ctx.clarificationSelectedLabels,
+            priorCandidateRefIds: ctx.priorCandidateRefIds,
+            isClarificationFollowUp: ctx.isClarificationFollowUp,
             searchContext: ctx.searchContextByRef.get(s.refId),
           }),
         }));
@@ -665,9 +714,15 @@ export async function executeToolCall(
             etaLocal: preview.etaLocal,
             deadlineFeasible: preview.deadlineFeasible,
             slackMinutes: preview.slackMinutes,
+            destination: {
+              refId: preview.destination.refId,
+              label: preview.destination.label,
+              accessibilityStatus: preview.destination.accessibilityStatus,
+            },
             stopRationales: preview.stops.map((s) => ({
               refId: s.refId,
               label: s.label,
+              accessibilityStatus: s.accessibilityStatus,
               selectionRationale: s.selectionRationale,
             })),
             retries,

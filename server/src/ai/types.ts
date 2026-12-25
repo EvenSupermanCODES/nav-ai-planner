@@ -1,6 +1,6 @@
 import type { AccessibilityStatus, MapsProvider } from '../maps/types.js';
 
-export const PROMPT_VERSION = 'nav-orchestrator-v2' as const;
+export const PROMPT_VERSION = 'nav-orchestrator-v3' as const;
 
 export type PreferenceKey = 'coffeeChain' | 'avoidTolls' | 'accessibilityNeed';
 
@@ -83,6 +83,7 @@ export interface PriorClarificationContext {
   draftId: string;
   pendingQuestion?: string | null;
   candidateRefs: CandidatePlaceSummary[];
+  preservedRefs?: CandidatePlaceSummary[];
   pendingQueries?: string[];
   selectedRefId?: string;
 }
@@ -91,6 +92,7 @@ export interface OrchestratorInput {
   userId: string;
   originRef: string;
   originLabel: string;
+  originCoords?: { lat: number; lng: number };
   prompt: string;
   deadlineUtc?: string | null;
   timezone: string;

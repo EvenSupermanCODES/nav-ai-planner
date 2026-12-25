@@ -575,7 +575,12 @@ export function App() {
     setOriginSearchBusy(true);
     setOriginSearchError(null);
     try {
-      const res = await api.resolvePlaces({ query: q, kind: 'geocode', maxResults: 5 });
+      const res = await api.resolvePlaces({
+        query: q,
+        kind: 'search',
+        maxResults: 5,
+        ...(origin ? { originRef: origin.refId } : {}),
+      });
       if (accountSeqRef.current !== sessionSeq) return;
       setOriginCandidates(res.candidates);
       if (res.candidates.length === 0) {
@@ -727,7 +732,7 @@ export function App() {
     });
   };
 
-  // Manual Destination search (POST /api/places/resolve with kind: 'geocode')
+  // Manual Destination search (POST /api/places/resolve with kind: 'search')
   const handleSearchDestination = async (e: FormEvent) => {
     e.preventDefault();
     const q = destQuery.trim();
@@ -739,7 +744,12 @@ export function App() {
     setDestSearchBusy(true);
     setDestSearchError(null);
     try {
-      const res = await api.resolvePlaces({ query: q, kind: 'geocode', maxResults: 5 });
+      const res = await api.resolvePlaces({
+        query: q,
+        kind: 'search',
+        maxResults: 5,
+        ...(origin ? { originRef: origin.refId } : {}),
+      });
       if (accountSeqRef.current !== sessionSeq) return;
       setDestCandidates(res.candidates);
       if (res.candidates.length === 0) {
@@ -776,7 +786,12 @@ export function App() {
     setStopSearchBusy(true);
     setStopSearchError(null);
     try {
-      const res = await api.resolvePlaces({ query: q, kind: 'search', maxResults: 5 });
+      const res = await api.resolvePlaces({
+        query: q,
+        kind: 'search',
+        maxResults: 5,
+        ...(origin ? { originRef: origin.refId } : {}),
+      });
       if (accountSeqRef.current !== sessionSeq) return;
       setStopCandidates(res.candidates);
       if (res.candidates.length === 0) {

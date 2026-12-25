@@ -274,6 +274,7 @@ tripsRouter.post('/plan', async (req, res, next) => {
         userId,
         originRef: origin.refId,
         originLabel: origin.label,
+        originCoords: { lat: origin.lat, lng: origin.lng },
         prompt: parsed.data.prompt,
         deadlineUtc: effectiveDeadlineUtc,
         timezone: effectiveTimezone,

@@ -7,24 +7,81 @@ import {
   type PlaceCandidate,
   type RouteResult,
   type RouteWaypoint,
+  type SearchPlacesOptions,
 } from './types.js';
 
 type MapsService = 'geocoding_v4' | 'places_new' | 'compute_routes';
+
+export const DEFAULT_LOCAL_SEARCH_RADIUS_KM = 35;
+const FALLBACK_LOCATION_BIAS_RADIUS_M = 50_000;
+
+const PROVINCE_OR_POSTAL_RE =
+  /^(?:[A-Z]{2}(?:\s+[A-Z]\d[A-Z]\s*\d[A-Z]\d|\s+\d{5}(?:-\d{4})?)?|[A-Z]\d[A-Z]\s*\d[A-Z]\d|\d{5}(?:-\d{4})?)$/;
+const COUNTRY_RE = /^(?:canada|united states|usa|us|uk|united kingdom)$/i;
 
 function parseDurationSeconds(raw?: string): number {
   const m = raw?.match(/^(\d+(?:\.\d+)?)s$/);
   return m ? Math.round(Number(m[1])) : 0;
 }
 
-function formatConciseAreaLabel(formattedAddress: string): string | null {
+export function buildLocalViewportRectangle(
+  near: { lat: number; lng: number },
+  radiusKm = DEFAULT_LOCAL_SEARCH_RADIUS_KM
+): {
+  low: { latitude: number; longitude: number };
+  high: { latitude: number; longitude: number };
+} {
+  const latDelta = radiusKm / 111.32;
+  const lngDelta = radiusKm / (111.32 * Math.max(0.1, Math.cos((near.lat * Math.PI) / 180)));
+  const lowLat = Math.max(-90, near.lat - latDelta);
+  const highLat = Math.min(90, near.lat + latDelta);
+  const lowLng = Math.max(-180, near.lng - lngDelta);
+  const highLng = Math.min(180, near.lng + lngDelta);
+  return {
+    low: {
+      latitude: Number(lowLat.toFixed(6)),
+      longitude: Number(lowLng.toFixed(6)),
+    },
+    high: {
+      latitude: Number(highLat.toFixed(6)),
+      longitude: Number(highLng.toFixed(6)),
+    },
+  };
+}
+
+export function formatConciseAreaLabel(
+  formattedAddress: string,
+  locality?: string | null
+): string | null {
   const parts = formattedAddress
     .split(',')
     .map((p) => p.trim().replace(/^\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?\s+/, '').trim())
     .filter((p) => p.length > 0 && !/^\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?$/.test(p));
   if (parts.length === 0) return null;
-  const concise = parts.slice(0, 2).join(', ');
-  const label = `Near ${concise}`;
-  return label.length > 80 ? `${label.slice(0, 77).trimEnd()}...` : label;
+
+  const selected = parts.slice(0, 2);
+
+  let city = locality?.trim() || null;
+  if (!city && parts.length >= 3) {
+    const candidateCity = parts
+      .slice(2)
+      .find((part) => !PROVINCE_OR_POSTAL_RE.test(part) && !COUNTRY_RE.test(part));
+    if (candidateCity) {
+      city = candidateCity;
+    }
+  }
+
+  if (city && !selected.some((part) => part.toLowerCase().includes(city!.toLowerCase()))) {
+    selected.push(city);
+  }
+
+  const label = `Near ${selected.join(', ')}`;
+  if (label.length <= 80) return label;
+  if (city && selected.length === 3) {
+    const withCity = `Near ${selected[0]}, ${city}`;
+    if (withCity.length <= 80) return withCity;
+  }
+  return `${label.slice(0, 77).trimEnd()}...`;
 }
 
 function mapAccessibility(opts?: {
@@ -119,40 +176,40 @@ export class LiveGoogleMapsProvider implements MapsProvider {
     try {
       const url = `https://geocode.googleapis.com/v4/geocode/location/${lat},${lng}`;
       const data = await this.callGoogle<{
-        results?: Array<{ formattedAddress?: string }>;
+        results?: Array<{
+          formattedAddress?: string;
+          addressComponents?: Array<{
+            longText?: string;
+            shortText?: string;
+            types?: string[];
+          }>;
+        }>;
       }>('geocoding_v4', url, {
         method: 'GET',
         headers: {
           'X-Goog-Api-Key': config.GOOGLE_MAPS_SERVER_KEY,
-          'X-Goog-FieldMask': 'results.formattedAddress',
+          'X-Goog-FieldMask': 'results.formattedAddress,results.addressComponents',
         },
       });
-      const formatted = data.results?.[0]?.formattedAddress;
+      const first = data.results?.[0];
+      const formatted = first?.formattedAddress;
       if (!formatted) return null;
-      return formatConciseAreaLabel(formatted);
+      const components = first?.addressComponents ?? [];
+      const localityComp =
+        components.find((c) => c.types?.includes('locality')) ??
+        components.find((c) => c.types?.includes('postal_town')) ??
+        components.find((c) => c.types?.includes('sublocality_level_1'));
+      const locality = localityComp?.longText ?? localityComp?.shortText ?? null;
+      return formatConciseAreaLabel(formatted, locality);
     } catch {
       return null;
     }
   }
 
-  async searchPlaces(
+  private async executeSearchText(
     rawQuery: string,
-    opts?: { maxResults?: number; near?: { lat: number; lng: number } }
+    body: Record<string, unknown>
   ): Promise<PlaceCandidate[]> {
-    const body: Record<string, unknown> = {
-      textQuery: rawQuery,
-      maxResultCount: Math.min(opts?.maxResults ?? 3, 5),
-      regionCode: 'CA',
-    };
-    if (opts?.near) {
-      body.locationBias = {
-        circle: {
-          center: { latitude: opts.near.lat, longitude: opts.near.lng },
-          radius: 10000,
-        },
-      };
-    }
-
     const data = await this.callGoogle<{
       places?: Array<{
         id?: string;
@@ -187,6 +244,55 @@ export class LiveGoogleMapsProvider implements MapsProvider {
         source: 'places_new',
         accessibilityStatus: mapAccessibility(p.accessibilityOptions),
       }));
+  }
+
+  async searchPlaces(
+    rawQuery: string,
+    opts?: SearchPlacesOptions
+  ): Promise<PlaceCandidate[]> {
+    const baseBody: Record<string, unknown> = {
+      textQuery: rawQuery,
+      maxResultCount: Math.min(opts?.maxResults ?? 3, 5),
+      regionCode: 'CA',
+    };
+
+    if (opts?.near && !opts.biasOnly) {
+      // Hard local containment (~35 km half-width rectangle). Never send both
+      // locationRestriction and locationBias in the same request (Google returns 400).
+      const restrictedResults = await this.executeSearchText(rawQuery, {
+        ...baseBody,
+        locationRestriction: {
+          rectangle: buildLocalViewportRectangle(opts.near),
+        },
+      });
+      if (restrictedResults.length > 0) {
+        return restrictedResults;
+      }
+      // Fallback for intentional out-of-town queries: retry once with soft locationBias only.
+      return this.executeSearchText(rawQuery, {
+        ...baseBody,
+        locationBias: {
+          circle: {
+            center: { latitude: opts.near.lat, longitude: opts.near.lng },
+            radius: FALLBACK_LOCATION_BIAS_RADIUS_M,
+          },
+        },
+      });
+    }
+
+    if (opts?.near && opts.biasOnly) {
+      return this.executeSearchText(rawQuery, {
+        ...baseBody,
+        locationBias: {
+          circle: {
+            center: { latitude: opts.near.lat, longitude: opts.near.lng },
+            radius: FALLBACK_LOCATION_BIAS_RADIUS_M,
+          },
+        },
+      });
+    }
+
+    return this.executeSearchText(rawQuery, baseBody);
   }
 
   private toRouteLocation(wp: RouteWaypoint) {

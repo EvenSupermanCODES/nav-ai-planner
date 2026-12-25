@@ -201,6 +201,7 @@ export const UNRESOLVED_PENDING_PREFIX = '__unresolved__:';
 export const EXPLICIT_STOP_PENDING_PREFIX = '__explicit__:';
 export const DEST_PENDING_PREFIX = '__dest__:';
 export const DEST_REF_PENDING_PREFIX = '__dest_ref__:';
+export const SELECTED_REF_PENDING_PREFIX = '__selected_ref__:';
 export const SUPPORTED_FIXTURE_PLACES_HINT =
   'Avalon Mall, Village Shopping Centre, Memorial University, Harbour View Cafe, coffee, gas, pharmacy';
 
@@ -227,7 +228,8 @@ export interface ParsedFixtureIntent {
 export function encodePendingQueries(
   stopQueries: ParsedStopQuery[],
   unresolvedClauses: string[],
-  preservedDestination?: PreservedDestination | null
+  preservedDestination?: PreservedDestination | null,
+  selectedRefIds?: string[]
 ): string[] {
   const encoded: string[] = [];
   if (preservedDestination) {
@@ -236,6 +238,13 @@ export function encodePendingQueries(
     } else if (preservedDestination.kind === 'query' && preservedDestination.query.trim()) {
       encoded.push(`${DEST_PENDING_PREFIX}${preservedDestination.query.trim()}`);
     }
+  }
+  const seenSelectedRefs = new Set<string>();
+  for (const refId of selectedRefIds ?? []) {
+    const clean = refId.trim();
+    if (!clean || seenSelectedRefs.has(clean)) continue;
+    seenSelectedRefs.add(clean);
+    encoded.push(`${SELECTED_REF_PENDING_PREFIX}${clean}`);
   }
   const seenStops = new Set<string>();
   for (const sq of stopQueries) {
@@ -259,9 +268,11 @@ export function decodePendingQueries(rawPendingQueries: string[]): {
   stopQueries: ParsedStopQuery[];
   unresolvedClauses: string[];
   preservedDestination: PreservedDestination | null;
+  selectedRefIds: string[];
 } {
   const stopQueries: ParsedStopQuery[] = [];
   const unresolvedClauses: string[] = [];
+  const selectedRefIds: string[] = [];
   let preservedDestination: PreservedDestination | null = null;
   for (const entry of rawPendingQueries) {
     if (typeof entry !== 'string') continue;
@@ -273,6 +284,9 @@ export function decodePendingQueries(rawPendingQueries: string[]): {
     } else if (trimmed.startsWith(DEST_PENDING_PREFIX)) {
       const query = trimmed.slice(DEST_PENDING_PREFIX.length).trim();
       if (query) preservedDestination = { kind: 'query', query, tool: 'geocode_place' };
+    } else if (trimmed.startsWith(SELECTED_REF_PENDING_PREFIX)) {
+      const refId = trimmed.slice(SELECTED_REF_PENDING_PREFIX.length).trim();
+      if (refId && !selectedRefIds.includes(refId)) selectedRefIds.push(refId);
     } else if (trimmed.startsWith(UNRESOLVED_PENDING_PREFIX)) {
       const clause = trimmed.slice(UNRESOLVED_PENDING_PREFIX.length).trim();
       if (clause) unresolvedClauses.push(clause);
@@ -283,7 +297,7 @@ export function decodePendingQueries(rawPendingQueries: string[]): {
       stopQueries.push({ query: trimmed, tool: 'search_places', explicit: false });
     }
   }
-  return { stopQueries, unresolvedClauses, preservedDestination };
+  return { stopQueries, unresolvedClauses, preservedDestination, selectedRefIds };
 }
 
 function normalizeClauseForMatch(text: string): string {
@@ -1148,9 +1162,9 @@ export class FixtureLlmProvider implements LlmProvider {
       if (!resolvedDestination && replyState.preservedDestination) {
         const preserved = replyState.preservedDestination;
         if (preserved.kind === 'ref') {
-          const matchedRef = contextMeta.priorContext.candidateRefs.find(
-            (c) => c.refId === preserved.refId
-          );
+          const matchedRef =
+            contextMeta.priorContext.candidateRefs.find((c) => c.refId === preserved.refId) ??
+            contextMeta.priorContext.preservedRefs?.find((c) => c.refId === preserved.refId);
           resolvedDestination = matchedRef ?? {
             refId: preserved.refId,
             label: preserved.refId,
