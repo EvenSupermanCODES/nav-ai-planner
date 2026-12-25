@@ -16,7 +16,8 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env.CI),
-  retries: process.env.CI ? 1 : 0,
+  // Keep retries at 0 so the single-process E2E smoke suite never trips the 60 req/60s /api rate limit.
+  retries: 0,
   timeout: 30_000,
   expect: {
     timeout: 10_000,
@@ -24,7 +25,7 @@ export default defineConfig({
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: clientBaseUrl,
-    trace: 'on-first-retry',
+    trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'off',
   },

@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Postgres, Tests, Eval, Builds, E2E & Hygiene
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://hariat_app:hariat_app_dev_only@127.0.0.1:5433/hariat_nav
+      MIGRATION_DATABASE_URL: postgres://hariat_owner:hariat_owner_dev_only@127.0.0.1:5433/hariat_nav
+      SESSION_SECRET: ci_test_session_secret_for_hariat_nav_ai_32chars
+      MAPS_MODE: fixture
+      LLM_MODE: fixture
+      AI_TIMEOUT_MS: "10000"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Validate and boot Docker Compose Postgres 16
+        run: |
+          set -euo pipefail
+          docker compose config -q
+          docker compose up -d --wait
+          if docker compose logs --no-color postgres | grep -q 'FATAL:'; then
+            echo "ERROR: Detected FATAL error in Postgres container logs:"
+            docker compose logs --no-color postgres
+            exit 1
+          fi
+          echo "Docker Compose Postgres 16 booted cleanly with zero FATAL errors."
+
+      - name: Apply schema as hariat_owner and verify least-privilege hariat_app role
+        run: |
+          set -euo pipefail
+          docker compose exec -T -e PGPASSWORD=hariat_owner_dev_only postgres \
+            psql -h 127.0.0.1 -U hariat_owner -d hariat_nav -v ON_ERROR_STOP=1 \
+            < server/migrations/001_init.sql
+          if docker compose exec -T -e PGPASSWORD=hariat_app_dev_only postgres \
+            psql -h 127.0.0.1 -U hariat_app -d hariat_nav -v ON_ERROR_STOP=1 \
+            -c "CREATE TABLE public.ci_least_priv_probe (id INT);"; then
+            echo "ERROR: hariat_app was unexpectedly permitted to CREATE TABLE."
+            exit 1
+          fi
+          echo "Confirmed: hariat_owner migrated schema cleanly and hariat_app is denied CREATE TABLE."
+
+      - name: Install dependencies (server, client, e2e)
+        run: |
+          set -euo pipefail
+          npm --prefix server ci
+          npm --prefix client ci
+          npm --prefix e2e ci
+
+      - name: Seed demo users
+        env:
+          DEMO_ALICE_PASSWORD: ci_alice_demo_password_123
+          DEMO_BOB_PASSWORD: ci_bob_demo_password_123
+        run: npm --prefix server run seed
+
+      - name: Run backend unit and integration regression suite
+        run: npm --prefix server test
+
+      - name: Run opt-in eval harness fixture dry-run
+        run: npm --prefix server run eval:live -- --fixture
+
+      - name: Build server and client packages
+        run: |
+          set -euo pipefail
+          npm --prefix server run build
+          npm --prefix client run build
+
+      - name: Install Playwright Chromium and run E2E smoke suite
+        run: |
+          set -euo pipefail
+          npx --prefix e2e playwright install --with-deps chromium
+          npm --prefix e2e test -- --retries=0
+
+      - name: Run doc/hygiene check and verify .env files are untracked
+        run: |
+          set -euo pipefail
+          node scripts/check-docs.mjs
+          tracked_envs="$(git ls-files .env server/.env client/.env)"
+          if [ -n "$tracked_envs" ]; then
+            echo "ERROR: Environment file(s) tracked in git:"
+            echo "$tracked_envs"
+            exit 1
+          fi
+          echo "Confirmed: server/.env and client/.env are absent from git tracking."
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-e2e-artifacts
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          if-no-files-found: ignore
+
+      - name: Tear down Docker Compose
+        if: always()
+        run: docker compose down -v
