@@ -11,8 +11,8 @@ import { requireAuth } from '../auth/session.js';
 import { config } from '../config.js';
 import { query, withTransaction } from '../db.js';
 import { fixtureMapsProvider, getMapsProvider, withSingleTransientRetry } from '../maps/index.js';
-import { MapsError } from '../maps/types.js';
-import { computeEtaSummary, normalizeTimezone } from '../services/eta.js';
+import { MapsError, type AccessibilityStatus } from '../maps/types.js';
+import { computeEtaSummary, normalizeTimezone, reconcileLegDistancesKm } from '../services/eta.js';
 import { getOwnedPlaceRefs } from '../services/placeRefs.js';
 import {
   computeDistanceFromRouteM,
@@ -78,6 +78,7 @@ interface ActiveTripRow {
   destination_label: string;
   destination_lat: number;
   destination_lng: number;
+  destination_accessibility_status: string | null;
   distance_m: number;
   drive_duration_s: number;
   visit_duration_s: number;
@@ -86,6 +87,13 @@ interface ActiveTripRow {
   deadline_utc: Date | null;
   timezone: string;
   history_opt_in: boolean;
+}
+
+function normalizeAccessibilityStatus(raw: string | null | undefined): AccessibilityStatus {
+  if (raw === 'accessible' || raw === 'limited' || raw === 'not_accessible') {
+    return raw;
+  }
+  return 'unknown';
 }
 
 interface TripStopRow {
@@ -123,6 +131,7 @@ function buildActiveTripPayload(trip: ActiveTripRow, stops: TripStopRow[]) {
         label: trip.destination_label,
         lat: trip.destination_lat,
         lng: trip.destination_lng,
+        accessibilityStatus: normalizeAccessibilityStatus(trip.destination_accessibility_status),
       },
       stops,
       distanceM: trip.distance_m,
@@ -472,6 +481,10 @@ tripsRouter.post('/plan', async (req, res, next) => {
       deadlineUtc: parsed.data.deadlineUtc ?? null,
       timezone,
     });
+    const reconciledDistances = reconcileLegDistancesKm(
+      route.distanceM,
+      route.legs.map((l) => l.distanceM)
+    );
 
     const preview: DraftPreviewPayload = {
       origin: {
@@ -501,6 +514,7 @@ tripsRouter.post('/plan', async (req, res, next) => {
         accessibilityStatus: destination.accessibilityStatus,
       },
       distanceM: route.distanceM,
+      displayDistanceKm: reconciledDistances.totalKm,
       driveDurationS: eta.driveDurationS,
       visitDurationS: eta.visitDurationS,
       totalDurationS: eta.totalDurationS,
@@ -511,7 +525,10 @@ tripsRouter.post('/plan', async (req, res, next) => {
       deadlineFeasible: eta.deadlineFeasible,
       slackMinutes: eta.slackMinutes,
       encodedPolyline: route.encodedPolyline,
-      legs: route.legs,
+      legs: route.legs.map((leg, idx) => ({
+        ...leg,
+        displayDistanceKm: reconciledDistances.legKms[idx],
+      })),
       providerMode: route.providerMode,
       retries,
     };
@@ -721,13 +738,15 @@ tripsRouter.post('/confirm', async (req, res, next) => {
 tripsRouter.get('/active', async (req, res, next) => {
   try {
     const tripRes = await query<ActiveTripRow>(
-      `SELECT id, version, status, origin_label, origin_lat, origin_lng,
-              destination_label, destination_lat, destination_lng,
-              distance_m, drive_duration_s, visit_duration_s,
-              encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
-       FROM trips
-       WHERE user_id = $1 AND status = 'active'
-       ORDER BY created_at DESC
+      `SELECT t.id, t.version, t.status, t.origin_label, t.origin_lat, t.origin_lng,
+              t.destination_label, t.destination_lat, t.destination_lng,
+              COALESCE(td.preview_json->'destination'->>'accessibilityStatus', 'unknown') AS destination_accessibility_status,
+              t.distance_m, t.drive_duration_s, t.visit_duration_s,
+              t.encoded_polyline, t.provider_mode, t.deadline_utc, t.timezone, t.history_opt_in
+       FROM trips t
+       LEFT JOIN trip_drafts td ON td.id = t.draft_id
+       WHERE t.user_id = $1 AND t.status = 'active'
+       ORDER BY t.created_at DESC
        LIMIT 1`,
       [req.authUser!.id]
     );
@@ -763,17 +782,19 @@ tripsRouter.get('/history', async (req, res, next) => {
         updated_at: Date;
       }
     >(
-      `SELECT id, version, status, origin_label, origin_lat, origin_lng,
-              destination_label, destination_lat, destination_lng,
-              distance_m, drive_duration_s, visit_duration_s,
-              encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in,
-              expires_at, completed_at, created_at, updated_at
-       FROM trips
-       WHERE user_id = $1
-         AND history_opt_in = TRUE
-         AND status IN ('completed', 'cancelled', 'active')
-         AND (expires_at IS NULL OR expires_at > NOW())
-       ORDER BY created_at DESC
+      `SELECT t.id, t.version, t.status, t.origin_label, t.origin_lat, t.origin_lng,
+              t.destination_label, t.destination_lat, t.destination_lng,
+              COALESCE(td.preview_json->'destination'->>'accessibilityStatus', 'unknown') AS destination_accessibility_status,
+              t.distance_m, t.drive_duration_s, t.visit_duration_s,
+              t.encoded_polyline, t.provider_mode, t.deadline_utc, t.timezone, t.history_opt_in,
+              t.expires_at, t.completed_at, t.created_at, t.updated_at
+       FROM trips t
+       LEFT JOIN trip_drafts td ON td.id = t.draft_id
+       WHERE t.user_id = $1
+         AND t.history_opt_in = TRUE
+         AND t.status IN ('completed', 'cancelled', 'active')
+         AND (t.expires_at IS NULL OR t.expires_at > NOW())
+       ORDER BY t.created_at DESC
        LIMIT 20`,
       [req.authUser!.id]
     );
@@ -810,6 +831,7 @@ tripsRouter.get('/history', async (req, res, next) => {
           label: trip.destination_label,
           lat: trip.destination_lat,
           lng: trip.destination_lng,
+          accessibilityStatus: normalizeAccessibilityStatus(trip.destination_accessibility_status),
         },
         stops: stopsByTrip.get(trip.id) ?? [],
         distanceM: trip.distance_m,
@@ -871,13 +893,15 @@ tripsRouter.post('/:id/stops/:stopId/complete', async (req, res, next) => {
 
     const outcome = await withTransaction(async (client) => {
       const tripRes = await client.query<ActiveTripRow>(
-        `SELECT id, version, status, origin_label, origin_lat, origin_lng,
-                destination_label, destination_lat, destination_lng,
-                distance_m, drive_duration_s, visit_duration_s,
-                encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
-         FROM trips
-         WHERE id = $1 AND user_id = $2
-         FOR UPDATE`,
+        `SELECT t.id, t.version, t.status, t.origin_label, t.origin_lat, t.origin_lng,
+                t.destination_label, t.destination_lat, t.destination_lng,
+                COALESCE(td.preview_json->'destination'->>'accessibilityStatus', 'unknown') AS destination_accessibility_status,
+                t.distance_m, t.drive_duration_s, t.visit_duration_s,
+                t.encoded_polyline, t.provider_mode, t.deadline_utc, t.timezone, t.history_opt_in
+         FROM trips t
+         LEFT JOIN trip_drafts td ON td.id = t.draft_id
+         WHERE t.id = $1 AND t.user_id = $2
+         FOR UPDATE OF t`,
         [tripId, userId]
       );
 
@@ -963,12 +987,14 @@ tripsRouter.post('/:id/location', async (req, res, next) => {
     const tripId = tripIdParsed.data;
 
     const tripRes = await query<ActiveTripRow & { destination_place_id: string | null }>(
-      `SELECT id, version, status, origin_label, origin_lat, origin_lng,
-              destination_place_id, destination_label, destination_lat, destination_lng,
-              distance_m, drive_duration_s, visit_duration_s,
-              encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
-       FROM trips
-       WHERE id = $1 AND user_id = $2`,
+      `SELECT t.id, t.version, t.status, t.origin_label, t.origin_lat, t.origin_lng,
+              t.destination_place_id, t.destination_label, t.destination_lat, t.destination_lng,
+              COALESCE(td.preview_json->'destination'->>'accessibilityStatus', 'unknown') AS destination_accessibility_status,
+              t.distance_m, t.drive_duration_s, t.visit_duration_s,
+              t.encoded_polyline, t.provider_mode, t.deadline_utc, t.timezone, t.history_opt_in
+       FROM trips t
+       LEFT JOIN trip_drafts td ON td.id = t.draft_id
+       WHERE t.id = $1 AND t.user_id = $2`,
       [tripId, userId]
     );
 
@@ -1043,13 +1069,15 @@ tripsRouter.post('/:id/location', async (req, res, next) => {
 
     const outcome = await withTransaction(async (client) => {
       const lockedRes = await client.query<ActiveTripRow>(
-        `SELECT id, version, status, origin_label, origin_lat, origin_lng,
-                destination_label, destination_lat, destination_lng,
-                distance_m, drive_duration_s, visit_duration_s,
-                encoded_polyline, provider_mode, deadline_utc, timezone, history_opt_in
-         FROM trips
-         WHERE id = $1 AND user_id = $2
-         FOR UPDATE`,
+        `SELECT t.id, t.version, t.status, t.origin_label, t.origin_lat, t.origin_lng,
+                t.destination_label, t.destination_lat, t.destination_lng,
+                COALESCE(td.preview_json->'destination'->>'accessibilityStatus', 'unknown') AS destination_accessibility_status,
+                t.distance_m, t.drive_duration_s, t.visit_duration_s,
+                t.encoded_polyline, t.provider_mode, t.deadline_utc, t.timezone, t.history_opt_in
+         FROM trips t
+         LEFT JOIN trip_drafts td ON td.id = t.draft_id
+         WHERE t.id = $1 AND t.user_id = $2
+         FOR UPDATE OF t`,
         [tripId, userId]
       );
 

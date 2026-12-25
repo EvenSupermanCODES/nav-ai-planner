@@ -4,7 +4,16 @@ import { query } from '../db.js';
 import { getMapsProvider } from '../maps/index.js';
 import { MapsError } from '../maps/types.js';
 import { normalizeTimezone } from '../services/eta.js';
-import { getLlmProvider, LlmError, logSanitizedError, parseFixtureIntent } from './llmProvider.js';
+import {
+  decodePendingQueries,
+  encodePendingQueries,
+  getLlmProvider,
+  LlmError,
+  logSanitizedError,
+  parseFixtureIntent,
+  resolveClarificationReplyState,
+  type PreservedDestination,
+} from './llmProvider.js';
 import { executeToolCall, ORCHESTRATOR_TOOLS, type ToolExecutionContext } from './tools.js';
 import {
   PROMPT_VERSION,
@@ -26,10 +35,10 @@ Strict safety and grounding rules:
 2. NEVER invent place references (refId), addresses, coordinates, travel times, traffic conditions, or accessibility claims. Use ONLY opaque refIds provided in the user context or returned by tools in this session.
 3. NEVER fabricate accessibility details. If a place has accessibilityStatus="unknown", report that accessibility is unknown.
 4. Only use the 5 registered tools: geocode_place, search_places, compute_verified_route, request_clarification, finalize_trip_draft.
-5. If a requested destination or stop is ambiguous (for example, "mall" matching multiple shopping centres), call request_clarification with ONE concise question and the verified candidateRefs.
+5. NEVER silently drop or omit any destination or intermediate stop requested by the user (including chained clauses such as "and then to ..."). Every requested stop and destination MUST be verified via search_places or geocode_place. If ANY requested destination or stop is ambiguous OR returns no verified candidates from search_places/geocode_place, you MUST call request_clarification stating clearly which requested stop or destination could not be verified or needs disambiguation, rather than finalizing a partial route.
 6. Honor explicit active user preferences (coffeeChain, avoidTolls, accessibilityNeed) when the user makes a generic request without naming a conflicting brand or choice.
 7. Before calling finalize_trip_draft, you MUST call compute_verified_route with the exact same originRef, stopRefs, and destinationRef and receive ok=true.
-8. Keep summaries concise, factual, and grounded strictly in verified tool outputs.`;
+8. Keep summaries concise, factual, and grounded strictly in verified tool outputs. Briefly reflect the stop selection rationale returned by compute_verified_route without claiming a saved preference match when none is saved.`;
 
 async function loadUserPreferences(userId: string): Promise<ActivePreference[]> {
   const res = await query<{ key: PreferenceKey; value: string }>(
@@ -64,6 +73,7 @@ function buildUserPromptMessage(params: {
   };
 
   if (params.priorContext) {
+    const decodedPrior = decodePendingQueries(params.priorContext.pendingQueries ?? []);
     payload.priorClarification = {
       pendingQuestion: params.priorContext.pendingQuestion ?? null,
       selectedRefId: params.priorContext.selectedRefId ?? null,
@@ -73,7 +83,13 @@ function buildUserPromptMessage(params: {
         formattedAddress: c.formattedAddress,
         accessibilityStatus: c.accessibilityStatus,
       })),
-      pendingStopQueries: params.priorContext.pendingQueries ?? [],
+      pendingDestination: decodedPrior.preservedDestination
+        ? decodedPrior.preservedDestination.kind === 'ref'
+          ? decodedPrior.preservedDestination.refId
+          : decodedPrior.preservedDestination.query
+        : null,
+      pendingStopQueries: decodedPrior.stopQueries.map((s) => s.query),
+      unresolvedClauses: decodedPrior.unresolvedClauses,
     };
   }
 
@@ -146,6 +162,11 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
     candidateMap.set(c.refId, c);
   }
 
+  const priorDecoded = decodePendingQueries(input.priorContext?.pendingQueries ?? []);
+  const explicitStopQueries = new Set<string>(
+    priorDecoded.stopQueries.filter((s) => s.explicit).map((s) => s.query.toLowerCase())
+  );
+
   const ctx: ToolExecutionContext = {
     userId: input.userId,
     originRef: input.originRef,
@@ -153,6 +174,10 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
     defaultDeadlineUtc: deadlineUtc,
     deadlineMs,
     maps: mapsProvider,
+    activePreferences,
+    userPrompt: input.prompt,
+    explicitStopQueries,
+    searchContextByRef: new Map(),
     candidateMap,
     verifiedRoutes: new Map(),
     terminalResult: null,
@@ -320,10 +345,62 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         });
 
         if (ctx.terminalResult.status === 'clarifying') {
-          const parsedIntent = parseFixtureIntent(input.prompt, activePreferences);
-          const pendingQueries =
-            input.priorContext?.pendingQueries ??
-            parsedIntent.stopQueries.map((s) => s.query);
+          const replyState = input.priorContext
+            ? resolveClarificationReplyState({
+                prompt: input.prompt,
+                activePreferences,
+                priorStopQueries: priorDecoded.stopQueries,
+                priorUnresolvedClauses: priorDecoded.unresolvedClauses,
+                priorDestination: priorDecoded.preservedDestination,
+                hasPriorCandidates: input.priorContext.candidateRefs.length > 0,
+                hasSelectedRefId: Boolean(input.priorContext.selectedRefId),
+              })
+            : {
+                remainingPrompt: input.prompt,
+                unresolvedClauses: [],
+                stopQueries: [],
+                preservedDestination: null,
+                droppedUnresolved: false,
+                replacedPriorState: false,
+              };
+
+          const mergedStopQueries = [...replyState.stopQueries];
+          const mergedUnresolved = [...replyState.unresolvedClauses];
+          let preservedDest: PreservedDestination | null = replyState.preservedDestination;
+
+          if (input.priorContext?.selectedRefId) {
+            const selectedCandidate = input.priorContext.candidateRefs.find(
+              (c) => c.refId === input.priorContext!.selectedRefId
+            );
+            preservedDest = selectedCandidate
+              ? { kind: 'query', query: selectedCandidate.label, tool: 'geocode_place' }
+              : { kind: 'ref', refId: input.priorContext.selectedRefId };
+          } else if (replyState.remainingPrompt.trim().length > 0) {
+            const parsedIntent = parseFixtureIntent(replyState.remainingPrompt, activePreferences);
+            for (const sq of parsedIntent.stopQueries) {
+              if (!mergedStopQueries.some((s) => s.query.toLowerCase() === sq.query.toLowerCase())) {
+                mergedStopQueries.push(sq);
+              }
+            }
+            for (const u of parsedIntent.unresolvedClauses) {
+              if (!mergedUnresolved.some((existing) => existing.toLowerCase() === u.toLowerCase())) {
+                mergedUnresolved.push(u);
+              }
+            }
+            if (parsedIntent.destination?.kind === 'resolved_query') {
+              preservedDest = {
+                kind: 'query',
+                query: parsedIntent.destination.query,
+                tool: parsedIntent.destination.tool,
+              };
+            }
+          }
+
+          const pendingQueries = encodePendingQueries(
+            mergedStopQueries,
+            mergedUnresolved,
+            preservedDest
+          );
           return {
             status: 'clarifying',
             question: ctx.terminalResult.question,

@@ -107,11 +107,13 @@ export interface PreviewStop {
   lng: number;
   visitMinutes: number;
   accessibilityStatus: AccessibilityStatus;
+  selectionRationale?: string;
 }
 
 export interface PreviewLeg {
   distanceM: number;
   durationS: number;
+  displayDistanceKm?: string;
 }
 
 export interface DraftPreviewPayload {
@@ -133,6 +135,7 @@ export interface DraftPreviewPayload {
     accessibilityStatus: AccessibilityStatus;
   };
   distanceM: number;
+  displayDistanceKm?: string;
   driveDurationS: number;
   visitDurationS: number;
   totalDurationS: number;
@@ -246,7 +249,12 @@ export interface ActiveTrip {
   version: number;
   status: string;
   origin: { label: string; lat: number; lng: number };
-  destination: { label: string; lat: number; lng: number };
+  destination: {
+    label: string;
+    lat: number;
+    lng: number;
+    accessibilityStatus?: AccessibilityStatus;
+  };
   stops: ActiveTripStop[];
   distanceM: number;
   encodedPolyline: string | null;
@@ -305,7 +313,12 @@ export interface TripHistoryEntry {
   version: number;
   status: string;
   origin: { label: string; lat: number; lng: number };
-  destination: { label: string; lat: number; lng: number };
+  destination: {
+    label: string;
+    lat: number;
+    lng: number;
+    accessibilityStatus?: AccessibilityStatus;
+  };
   stops: ActiveTripStop[];
   distanceM: number;
   driveDurationS: number;

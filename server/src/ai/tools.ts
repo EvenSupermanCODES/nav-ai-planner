@@ -1,9 +1,11 @@
 import { z } from 'zod';
+import { haversineMeters } from '../maps/fixtureProvider.js';
 import { withSingleTransientRetry } from '../maps/index.js';
 import { MapsError, type MapsProvider } from '../maps/types.js';
-import { computeEtaSummary, normalizeTimezone } from '../services/eta.js';
-import { getOwnedPlaceRefs, saveVerifiedPlaces } from '../services/placeRefs.js';
+import { computeEtaSummary, normalizeTimezone, reconcileLegDistancesKm } from '../services/eta.js';
+import { getOwnedPlaceRefs, saveVerifiedPlaces, type VerifiedPlaceRef } from '../services/placeRefs.js';
 import type {
+  ActivePreference,
   CandidatePlaceSummary,
   DraftPreviewPayload,
   LlmToolDefinition,
@@ -44,7 +46,7 @@ const computeVerifiedRouteArgsSchema = z
 
 const requestClarificationArgsSchema = z
   .object({
-    question: z.string().trim().min(5).max(300),
+    question: z.string().trim().min(5).max(500),
     candidateRefs: z.array(refIdSchema).max(6),
   })
   .strict();
@@ -150,7 +152,7 @@ export const ORCHESTRATOR_TOOLS: LlmToolDefinition[] = [
     type: 'function',
     name: 'request_clarification',
     description:
-      'Stop planning and ask the user one concise clarification question when a destination or stop is ambiguous. All candidateRefs must be verified refs from this session.',
+      'Stop planning and ask the user one concise clarification question when a destination or stop is ambiguous or cannot be verified. All candidateRefs must be verified refs from this session, or an empty array when no verified candidates exist.',
     strict: true,
     parameters: {
       type: 'object',
@@ -162,7 +164,8 @@ export const ORCHESTRATOR_TOOLS: LlmToolDefinition[] = [
         candidateRefs: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Verified opaque place reference IDs the user can choose between.',
+          description:
+            'Verified opaque place reference IDs the user can choose between, or an empty array if none.',
         },
       },
       required: ['question', 'candidateRefs'],
@@ -217,6 +220,11 @@ export type ToolTerminalResult =
       preview: DraftPreviewPayload;
     };
 
+export interface StopSearchContext {
+  query: string;
+  candidateCoords: Array<{ refId: string; lat: number; lng: number }>;
+}
+
 export interface ToolExecutionContext {
   userId: string;
   originRef: string;
@@ -224,11 +232,85 @@ export interface ToolExecutionContext {
   defaultDeadlineUtc: string | null;
   deadlineMs: number;
   maps: MapsProvider;
+  activePreferences: ActivePreference[];
+  userPrompt: string;
+  explicitStopQueries: Set<string>;
+  searchContextByRef: Map<string, StopSearchContext>;
   candidateMap: Map<string, CandidatePlaceSummary>;
   verifiedRoutes: Map<string, DraftPreviewPayload>;
   terminalResult: ToolTerminalResult | null;
   hadRetryRecovery: boolean;
   hadBlockedToolAttempt: boolean;
+}
+
+const EXPLICIT_BRAND_MATCHERS: Array<{ promptPattern: RegExp; labelPattern: RegExp }> = [
+  { promptPattern: /\bstarbucks\b/i, labelPattern: /\bstarbucks\b/i },
+  { promptPattern: /\b(?:tim\s+hortons|tim'?s|tims)\b/i, labelPattern: /\btim\s+hortons\b/i },
+  { promptPattern: /\bjumping\s+bean\b/i, labelPattern: /\bjumping\s+bean\b/i },
+  { promptPattern: /\bharbour\s+view\b/i, labelPattern: /\bharbour\s+view\b/i },
+  { promptPattern: /\besso\b/i, labelPattern: /\besso\b/i },
+  { promptPattern: /\birving\b/i, labelPattern: /\birving\b/i },
+  { promptPattern: /\bshoppers\b/i, labelPattern: /\bshoppers\b/i },
+  { promptPattern: /\bavalon\b/i, labelPattern: /\bavalon\b/i },
+  { promptPattern: /\bvillage\b/i, labelPattern: /\bvillage\b/i },
+  { promptPattern: /\b(?:memorial|mun)\b/i, labelPattern: /\bmemorial\b/i },
+];
+
+function hasActiveAccessibilityPref(activePreferences: ActivePreference[]): boolean {
+  const pref = activePreferences.find((p) => p.key === 'accessibilityNeed');
+  if (!pref) return false;
+  const val = pref.value.trim().toLowerCase();
+  return val.length > 0 && val !== 'none' && val !== 'false' && val !== 'no';
+}
+
+function deriveStopSelectionRationale(params: {
+  stop: VerifiedPlaceRef;
+  origin: VerifiedPlaceRef;
+  destination: VerifiedPlaceRef;
+  activePreferences: ActivePreference[];
+  userPrompt: string;
+  explicitStopQueries: Set<string>;
+  searchContext?: StopSearchContext;
+}): string {
+  const { stop, origin, destination, activePreferences, userPrompt, explicitStopQueries, searchContext } =
+    params;
+
+  const isExplicitInPrompt = EXPLICIT_BRAND_MATCHERS.some(
+    ({ promptPattern, labelPattern }) =>
+      promptPattern.test(userPrompt) && labelPattern.test(stop.label)
+  );
+  const isExplicitFromPrior = Boolean(
+    searchContext && explicitStopQueries.has(searchContext.query.toLowerCase())
+  );
+
+  if (isExplicitInPrompt || isExplicitFromPrior) {
+    return 'Matched explicit request';
+  }
+
+  const coffeePref = activePreferences.find((p) => p.key === 'coffeeChain');
+  if (coffeePref) {
+    const prefVal = coffeePref.value.trim().toLowerCase();
+    const labelLower = stop.label.toLowerCase();
+    if (prefVal && (labelLower.includes(prefVal) || (prefVal === "tim's" && labelLower.includes('tim hortons')))) {
+      return `Matched saved preference (${coffeePref.value.trim()})`;
+    }
+  }
+
+  if (hasActiveAccessibilityPref(activePreferences) && stop.accessibilityStatus === 'accessible') {
+    return 'Accessible match';
+  }
+
+  if (searchContext && searchContext.candidateCoords.length > 1) {
+    const detourFor = (pt: { lat: number; lng: number }) =>
+      haversineMeters(origin, pt) + haversineMeters(pt, destination);
+    const stopDetour = detourFor(stop);
+    const minDetour = Math.min(...searchContext.candidateCoords.map((c) => detourFor(c)));
+    if (stopDetour <= minDetour) {
+      return 'Nearest verified match';
+    }
+  }
+
+  return 'Default verified match';
 }
 
 export interface ToolCallExecutionResult {
@@ -324,6 +406,7 @@ export async function executeToolCall(
         if (retries > 0) ctx.hadRetryRecovery = true;
 
         const saved = await saveVerifiedPlaces(ctx.userId, rawCandidates);
+        const candidateCoords = saved.map((c) => ({ refId: c.refId, lat: c.lat, lng: c.lng }));
         const opaqueCandidates = saved.map((c) => {
           const summary: CandidatePlaceSummary = {
             refId: c.refId,
@@ -332,6 +415,10 @@ export async function executeToolCall(
             accessibilityStatus: c.accessibilityStatus,
           };
           ctx.candidateMap.set(c.refId, summary);
+          ctx.searchContextByRef.set(c.refId, {
+            query: parsed.data.query,
+            candidateCoords,
+          });
           return summary;
         });
 
@@ -378,6 +465,7 @@ export async function executeToolCall(
         if (retries > 0) ctx.hadRetryRecovery = true;
 
         const saved = await saveVerifiedPlaces(ctx.userId, rawCandidates);
+        const candidateCoords = saved.map((c) => ({ refId: c.refId, lat: c.lat, lng: c.lng }));
         const opaqueCandidates = saved.map((c) => {
           const summary: CandidatePlaceSummary = {
             refId: c.refId,
@@ -386,6 +474,10 @@ export async function executeToolCall(
             accessibilityStatus: c.accessibilityStatus,
           };
           ctx.candidateMap.set(c.refId, summary);
+          ctx.searchContextByRef.set(c.refId, {
+            query: parsed.data.query,
+            candidateCoords,
+          });
 
           return {
             refId: c.refId,
@@ -486,8 +578,7 @@ export async function executeToolCall(
         if (retries > 0) ctx.hadRetryRecovery = true;
 
         const timezone = normalizeTimezone(parsed.data.timezone || ctx.defaultTimezone);
-        const effectiveDeadlineUtc =
-          parsed.data.deadlineUtc !== undefined ? parsed.data.deadlineUtc : ctx.defaultDeadlineUtc;
+        const effectiveDeadlineUtc = parsed.data.deadlineUtc ?? ctx.defaultDeadlineUtc;
 
         const eta = computeEtaSummary({
           driveDurationS: route.driveDurationS,
@@ -495,6 +586,31 @@ export async function executeToolCall(
           deadlineUtc: effectiveDeadlineUtc,
           timezone,
         });
+
+        const reconciledDistances = reconcileLegDistancesKm(
+          route.distanceM,
+          route.legs.map((l) => l.distanceM)
+        );
+
+        const previewStops = resolvedStops.map((s) => ({
+          refId: s.refId,
+          placeId: s.placeId,
+          label: s.label,
+          formattedAddress: s.formattedAddress,
+          lat: s.lat,
+          lng: s.lng,
+          visitMinutes: s.visitMinutes,
+          accessibilityStatus: s.accessibilityStatus,
+          selectionRationale: deriveStopSelectionRationale({
+            stop: s,
+            origin,
+            destination,
+            activePreferences: ctx.activePreferences,
+            userPrompt: ctx.userPrompt,
+            explicitStopQueries: ctx.explicitStopQueries,
+            searchContext: ctx.searchContextByRef.get(s.refId),
+          }),
+        }));
 
         const preview: DraftPreviewPayload = {
           origin: {
@@ -504,16 +620,7 @@ export async function executeToolCall(
             lat: origin.lat,
             lng: origin.lng,
           },
-          stops: resolvedStops.map((s) => ({
-            refId: s.refId,
-            placeId: s.placeId,
-            label: s.label,
-            formattedAddress: s.formattedAddress,
-            lat: s.lat,
-            lng: s.lng,
-            visitMinutes: s.visitMinutes,
-            accessibilityStatus: s.accessibilityStatus,
-          })),
+          stops: previewStops,
           destination: {
             refId: destination.refId,
             placeId: destination.placeId,
@@ -524,6 +631,7 @@ export async function executeToolCall(
             accessibilityStatus: destination.accessibilityStatus,
           },
           distanceM: route.distanceM,
+          displayDistanceKm: reconciledDistances.totalKm,
           driveDurationS: eta.driveDurationS,
           visitDurationS: eta.visitDurationS,
           totalDurationS: eta.totalDurationS,
@@ -534,7 +642,10 @@ export async function executeToolCall(
           deadlineFeasible: eta.deadlineFeasible,
           slackMinutes: eta.slackMinutes,
           encodedPolyline: route.encodedPolyline,
-          legs: route.legs,
+          legs: route.legs.map((leg, idx) => ({
+            ...leg,
+            displayDistanceKm: reconciledDistances.legKms[idx],
+          })),
           providerMode: route.providerMode,
           retries,
         };
@@ -545,11 +656,17 @@ export async function executeToolCall(
           outputJson: JSON.stringify({
             ok: true,
             distanceM: preview.distanceM,
+            displayDistanceKm: preview.displayDistanceKm,
             driveDurationS: preview.driveDurationS,
             visitDurationS: preview.visitDurationS,
             etaLocal: preview.etaLocal,
             deadlineFeasible: preview.deadlineFeasible,
             slackMinutes: preview.slackMinutes,
+            stopRationales: preview.stops.map((s) => ({
+              refId: s.refId,
+              label: s.label,
+              selectionRationale: s.selectionRationale,
+            })),
             retries,
           }),
           telemetry: {

@@ -144,19 +144,142 @@ export function encodePolyline(points: Array<{ lat: number; lng: number }>): str
   return res;
 }
 
+const FIXTURE_SEARCH_STOPWORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'and',
+  'or',
+  'to',
+  'at',
+  'in',
+  'on',
+  'of',
+  'by',
+  'for',
+  'from',
+  'with',
+  'then',
+  'into',
+  'near',
+  'via',
+  'stop',
+  'stops',
+  'take',
+  'me',
+  'go',
+  'drive',
+  'route',
+  'head',
+  'grab',
+  'get',
+  'please',
+  'want',
+  'need',
+  'visit',
+  'also',
+  'after',
+  'before',
+  'next',
+  'plus',
+  'my',
+  'our',
+  'some',
+  'any',
+  'can',
+  'you',
+  'there',
+]);
+
+const ADDRESS_BOILERPLATE_WORDS = new Set([
+  'st',
+  'rd',
+  'ave',
+  'nl',
+  'canada',
+  'john',
+  'johns',
+  "john's",
+  'a1b',
+  'a1c',
+  'a1e',
+]);
+
+function normalizeSearchToken(token: string): string {
+  const clean = token.toLowerCase().replace(/^'+|'+$/g, '');
+  if (clean === 'center') return 'centre';
+  if (clean === "tim's") return 'tims';
+  return clean;
+}
+
+function tokenizeFixtureText(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9']+/)
+    .map(normalizeSearchToken)
+    .filter((t) => t.length >= 2);
+}
+
+function wordMatchesToken(word: string, token: string): boolean {
+  if (word === token) return true;
+  if (token.length >= 3 && (word === `${token}s` || token === `${word}s`)) return true;
+  return false;
+}
+
 function matchFixtures(rawQuery: string, maxResults = 3): PlaceCandidate[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return [];
-  const tokens = q.split(/\s+/).filter((t) => t.length >= 2);
+
+  const meaningfulTokens = tokenizeFixtureText(q).filter((t) => !FIXTURE_SEARCH_STOPWORDS.has(t));
+  if (meaningfulTokens.length === 0) return [];
+
+  const nonBoilerplateQueryTokens = meaningfulTokens.filter(
+    (t) => !ADDRESS_BOILERPLATE_WORDS.has(t)
+  );
+  if (nonBoilerplateQueryTokens.length === 0) return [];
+
+  const normalizedQueryPhrase = meaningfulTokens.join(' ');
 
   const scored = FIXTURE_PLACES.map((p) => {
-    const hay = `${p.label} ${p.formattedAddress} ${p.tags.join(' ')}`.toLowerCase();
+    const labelWords = tokenizeFixtureText(p.label);
+    const addressWords = tokenizeFixtureText(p.formattedAddress).filter(
+      (w) => !ADDRESS_BOILERPLATE_WORDS.has(w)
+    );
+    const tagTokens = p.tags.flatMap((tag) => tokenizeFixtureText(tag));
+    const exactTags = new Set(p.tags.map((t) => t.toLowerCase()));
+
     let score = 0;
-    if (hay.includes(q)) score += 10;
-    for (const t of tokens) {
-      if (p.tags.includes(t)) score += 5;
-      else if (hay.includes(t)) score += 2;
+    let matchedQueryTokens = 0;
+
+    if (
+      p.label.toLowerCase().includes(normalizedQueryPhrase) ||
+      exactTags.has(normalizedQueryPhrase)
+    ) {
+      score += 10;
     }
+
+    for (const t of nonBoilerplateQueryTokens) {
+      if (exactTags.has(t) || tagTokens.some((w) => wordMatchesToken(w, t))) {
+        score += 5;
+        matchedQueryTokens += 1;
+      } else if (labelWords.some((w) => wordMatchesToken(w, t))) {
+        score += 4;
+        matchedQueryTokens += 1;
+      } else if (addressWords.some((w) => wordMatchesToken(w, t))) {
+        score += 2;
+        matchedQueryTokens += 1;
+      }
+    }
+
+    // Prevent false positives when a multi-word unknown place (e.g. "water park" or
+    // "hospital on kenmount") only shares an incidental street/word token.
+    if (nonBoilerplateQueryTokens.length >= 2 && matchedQueryTokens < nonBoilerplateQueryTokens.length) {
+      const coverage = matchedQueryTokens / nonBoilerplateQueryTokens.length;
+      if (coverage < 0.6) {
+        score = 0;
+      }
+    }
+
     return { p, score };
   })
     .filter((x) => x.score > 0)

@@ -1,6 +1,6 @@
 import type { AccessibilityStatus } from '../maps/types.js';
 
-export const PROMPT_VERSION = 'nav-orchestrator-v1' as const;
+export const PROMPT_VERSION = 'nav-orchestrator-v2' as const;
 
 export type PreferenceKey = 'coffeeChain' | 'avoidTolls' | 'accessibilityNeed';
 
@@ -33,6 +33,7 @@ export interface DraftPreviewPayload {
     lng: number;
     visitMinutes: number;
     accessibilityStatus: AccessibilityStatus;
+    selectionRationale?: string;
   }>;
   destination: {
     refId: string;
@@ -44,6 +45,7 @@ export interface DraftPreviewPayload {
     accessibilityStatus: AccessibilityStatus;
   };
   distanceM: number;
+  displayDistanceKm?: string;
   driveDurationS: number;
   visitDurationS: number;
   totalDurationS: number;
@@ -54,7 +56,7 @@ export interface DraftPreviewPayload {
   deadlineFeasible: boolean | null;
   slackMinutes: number | null;
   encodedPolyline: string;
-  legs: Array<{ distanceM: number; durationS: number }>;
+  legs: Array<{ distanceM: number; durationS: number; displayDistanceKm?: string }>;
   providerMode: 'live' | 'fixture';
   retries: number;
 }

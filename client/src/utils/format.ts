@@ -5,7 +5,70 @@ import type {
 } from '../api';
 
 export function formatDistanceKm(meters: number): string {
-  return `${(meters / 1000).toFixed(1)} km`;
+  const safeMeters = Number.isFinite(meters) ? Math.max(0, meters) : 0;
+  return `${(Math.round(safeMeters / 100) / 10).toFixed(1)} km`;
+}
+
+export interface ReconciledDistancesKm {
+  totalKm: string;
+  totalTenths: number;
+  legKms: string[];
+  legTenths: number[];
+}
+
+export function reconcileLegDistancesKm(
+  totalDistanceM: number,
+  legDistancesM: number[]
+): ReconciledDistancesKm {
+  const safeTotalM = Number.isFinite(totalDistanceM) ? Math.max(0, totalDistanceM) : 0;
+  const totalTenths = Math.round(safeTotalM / 100);
+  const totalKm = `${(totalTenths / 10).toFixed(1)} km`;
+
+  if (legDistancesM.length === 0) {
+    return { totalKm, totalTenths, legKms: [], legTenths: [] };
+  }
+
+  const exactTenths = legDistancesM.map((m) =>
+    Number.isFinite(m) ? Math.max(0, m) / 100 : 0
+  );
+  const legTenths = exactTenths.map((t) => Math.floor(t));
+  const diff = totalTenths - legTenths.reduce((sum, t) => sum + t, 0);
+
+  if (diff > 0) {
+    const order = exactTenths
+      .map((t, index) => ({ index, remainder: t - Math.floor(t) }))
+      .sort((a, b) => b.remainder - a.remainder || a.index - b.index);
+    for (let i = 0; i < diff; i++) {
+      const target = order[i % order.length];
+      legTenths[target.index] += 1;
+    }
+  } else if (diff < 0) {
+    const order = exactTenths
+      .map((t, index) => ({ index, remainder: t - Math.floor(t) }))
+      .sort((a, b) => a.remainder - b.remainder || a.index - b.index);
+    let remaining = -diff;
+    let guard = 0;
+    while (remaining > 0 && guard < legTenths.length * 10) {
+      let decremented = false;
+      for (const item of order) {
+        if (remaining === 0) break;
+        if (legTenths[item.index] > 0) {
+          legTenths[item.index] -= 1;
+          remaining -= 1;
+          decremented = true;
+        }
+      }
+      if (!decremented) break;
+      guard += 1;
+    }
+  }
+
+  return {
+    totalKm,
+    totalTenths,
+    legKms: legTenths.map((t) => `${(t / 10).toFixed(1)} km`),
+    legTenths,
+  };
 }
 
 export function formatDuration(seconds: number): string {

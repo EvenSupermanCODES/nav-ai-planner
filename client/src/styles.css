@@ -590,6 +590,24 @@ body,
   font-size: 0.79rem;
 }
 
+.preview-replace-notice {
+  padding: 0.35rem 0.55rem;
+  font-size: 0.74rem;
+  font-weight: 500;
+}
+
+.stop-rationale {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.38rem;
+  border-radius: 5px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
 .pref-badges-row {
   display: flex;
   align-items: center;

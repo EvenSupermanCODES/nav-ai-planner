@@ -196,93 +196,767 @@ export class LiveOpenAiProvider implements LlmProvider {
   }
 }
 
-interface ParsedFixtureIntent {
-  stopQueries: Array<{ query: string; tool: 'search_places' | 'geocode_place' }>;
+export const UNRESOLVED_PENDING_PREFIX = '__unresolved__:';
+export const EXPLICIT_STOP_PENDING_PREFIX = '__explicit__:';
+export const DEST_PENDING_PREFIX = '__dest__:';
+export const DEST_REF_PENDING_PREFIX = '__dest_ref__:';
+export const SUPPORTED_FIXTURE_PLACES_HINT =
+  'Avalon Mall, Village Shopping Centre, Memorial University, Harbour View Cafe, coffee, gas, pharmacy';
+
+export interface ParsedStopQuery {
+  query: string;
+  tool: 'search_places' | 'geocode_place';
+  explicit?: boolean;
+}
+
+export type PreservedDestination =
+  | { kind: 'ref'; refId: string }
+  | { kind: 'query'; query: string; tool: 'search_places' | 'geocode_place' };
+
+export interface ParsedFixtureIntent {
+  stopQueries: ParsedStopQuery[];
   destination:
     | { kind: 'ambiguous_mall'; query: 'mall' }
     | { kind: 'resolved_query'; query: string; tool: 'search_places' | 'geocode_place' }
     | null;
+  unresolvedClauses: string[];
   appliedCoffeePreference: string | null;
+}
+
+export function encodePendingQueries(
+  stopQueries: ParsedStopQuery[],
+  unresolvedClauses: string[],
+  preservedDestination?: PreservedDestination | null
+): string[] {
+  const encoded: string[] = [];
+  if (preservedDestination) {
+    if (preservedDestination.kind === 'ref' && preservedDestination.refId.trim()) {
+      encoded.push(`${DEST_REF_PENDING_PREFIX}${preservedDestination.refId.trim()}`);
+    } else if (preservedDestination.kind === 'query' && preservedDestination.query.trim()) {
+      encoded.push(`${DEST_PENDING_PREFIX}${preservedDestination.query.trim()}`);
+    }
+  }
+  const seenStops = new Set<string>();
+  for (const sq of stopQueries) {
+    const key = sq.query.trim().toLowerCase();
+    if (!key || seenStops.has(key)) continue;
+    seenStops.add(key);
+    encoded.push(sq.explicit ? `${EXPLICIT_STOP_PENDING_PREFIX}${sq.query.trim()}` : sq.query.trim());
+  }
+  const seenUnresolved = new Set<string>();
+  for (const clause of unresolvedClauses) {
+    const clean = clause.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seenUnresolved.has(key)) continue;
+    seenUnresolved.add(key);
+    encoded.push(`${UNRESOLVED_PENDING_PREFIX}${clean}`);
+  }
+  return encoded;
+}
+
+export function decodePendingQueries(rawPendingQueries: string[]): {
+  stopQueries: ParsedStopQuery[];
+  unresolvedClauses: string[];
+  preservedDestination: PreservedDestination | null;
+} {
+  const stopQueries: ParsedStopQuery[] = [];
+  const unresolvedClauses: string[] = [];
+  let preservedDestination: PreservedDestination | null = null;
+  for (const entry of rawPendingQueries) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith(DEST_REF_PENDING_PREFIX)) {
+      const refId = trimmed.slice(DEST_REF_PENDING_PREFIX.length).trim();
+      if (refId) preservedDestination = { kind: 'ref', refId };
+    } else if (trimmed.startsWith(DEST_PENDING_PREFIX)) {
+      const query = trimmed.slice(DEST_PENDING_PREFIX.length).trim();
+      if (query) preservedDestination = { kind: 'query', query, tool: 'geocode_place' };
+    } else if (trimmed.startsWith(UNRESOLVED_PENDING_PREFIX)) {
+      const clause = trimmed.slice(UNRESOLVED_PENDING_PREFIX.length).trim();
+      if (clause) unresolvedClauses.push(clause);
+    } else if (trimmed.startsWith(EXPLICIT_STOP_PENDING_PREFIX)) {
+      const q = trimmed.slice(EXPLICIT_STOP_PENDING_PREFIX.length).trim();
+      if (q) stopQueries.push({ query: q, tool: 'search_places', explicit: true });
+    } else {
+      stopQueries.push({ query: trimmed, tool: 'search_places', explicit: false });
+    }
+  }
+  return { stopQueries, unresolvedClauses, preservedDestination };
+}
+
+function normalizeClauseForMatch(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/^(?:the|a|an)\s+/i, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface ClarificationReplyResolution {
+  remainingPrompt: string;
+  unresolvedClauses: string[];
+  stopQueries: ParsedStopQuery[];
+  preservedDestination: PreservedDestination | null;
+  droppedUnresolved: boolean;
+  replacedPriorState: boolean;
+}
+
+/**
+ * Resolves explicit user drop/override directives inside a clarification reply
+ * (e.g., "skip the park", "drop it", "just Avalon Mall") while preserving
+ * strict no-silent-drop guarantees when a user is merely disambiguating candidates.
+ */
+export function resolveClarificationReplyState(params: {
+  prompt: string;
+  activePreferences: ActivePreference[];
+  priorStopQueries: ParsedStopQuery[];
+  priorUnresolvedClauses: string[];
+  priorDestination: PreservedDestination | null;
+  hasPriorCandidates: boolean;
+  hasSelectedRefId: boolean;
+}): ClarificationReplyResolution {
+  const {
+    prompt,
+    activePreferences,
+    priorStopQueries,
+    priorUnresolvedClauses,
+    priorDestination,
+    hasPriorCandidates,
+    hasSelectedRefId,
+  } = params;
+
+  let unresolvedClauses = [...priorUnresolvedClauses];
+  let stopQueries = [...priorStopQueries];
+  let preservedDestination = priorDestination;
+  let droppedUnresolved = false;
+  let replacedPriorState = false;
+
+  if (hasSelectedRefId) {
+    return {
+      remainingPrompt: prompt,
+      unresolvedClauses,
+      stopQueries,
+      preservedDestination,
+      droppedUnresolved,
+      replacedPriorState,
+    };
+  }
+
+  let workingPrompt = prompt.trim();
+
+  // 1. Explicit scope restriction ("just Avalon Mall", "only Avalon Mall with coffee")
+  if (
+    /^(?:please\s+)?(?:just|only)\b/i.test(workingPrompt) &&
+    !/^(?:please\s+)?(?:just|only)\s+(?:continue|go|proceed|skip|drop)\b/i.test(workingPrompt)
+  ) {
+    const restrictedIntent = parseFixtureIntent(workingPrompt, activePreferences);
+    if (
+      (restrictedIntent.destination || restrictedIntent.stopQueries.length > 0) &&
+      restrictedIntent.unresolvedClauses.length === 0
+    ) {
+      return {
+        remainingPrompt: workingPrompt,
+        unresolvedClauses: [],
+        stopQueries: [],
+        preservedDestination: null,
+        droppedUnresolved: priorUnresolvedClauses.length > 0,
+        replacedPriorState: true,
+      };
+    }
+  }
+
+  // 2. Explicit drop of unresolved clauses ("skip the park", "drop it", "without the park", "no park", "never mind the park")
+  if (unresolvedClauses.length > 0) {
+    const dropDirectiveRe =
+      /\b(?:skip|drop|omit|remove|ignore|forget|without|never\s*mind|no)\s+(?:going\s+to\s+|visiting\s+|stopping\s+(?:at|by)\s+)?(?:it|them|that|those|(?:the\s+|a\s+|an\s+)?[a-z0-9][a-z0-9'\s-]{0,40}?)(?=\s*(?:,|;|and\b|then\b|instead\b|please\b|$))/gi;
+
+    const genericContinueRe =
+      /^(?:please\s+)?(?:(?:just\s+)?(?:continue|proceed|go\s+ahead)\s+without(?:\s+(?:it|them|that))?|skip(?:\s+(?:it|them|that))?|drop(?:\s+(?:it|them|that))?|never\s*mind|forget\s+(?:it|them|that))(?:\s+please)?[.!?]*$/i;
+
+    if (genericContinueRe.test(workingPrompt)) {
+      unresolvedClauses = [];
+      workingPrompt = '';
+      droppedUnresolved = true;
+    } else {
+      const matchedDropSpans: string[] = [];
+      workingPrompt = workingPrompt.replace(dropDirectiveRe, (fullMatch) => {
+        const targetRaw = fullMatch
+          .replace(
+            /^(?:skip|drop|omit|remove|ignore|forget|without|never\s*mind|no)\s+(?:going\s+to\s+|visiting\s+|stopping\s+(?:at|by)\s+)?/i,
+            ''
+          )
+          .trim();
+        const normTarget = normalizeClauseForMatch(targetRaw);
+
+        // Do not swallow known stop categories handled by parseFixtureIntent (e.g. "without coffee")
+        if (/^(?:coffee|cafe|gas|fuel|pharmacy|drug\s*store|tolls?)$/i.test(normTarget)) {
+          return fullMatch;
+        }
+
+        if (/^(?:it|them|that|those|the\s+rest|anything\s+else)$/i.test(normTarget)) {
+          unresolvedClauses = [];
+          droppedUnresolved = true;
+          matchedDropSpans.push(fullMatch);
+          return ' ';
+        }
+
+        const beforeCount = unresolvedClauses.length;
+        unresolvedClauses = unresolvedClauses.filter((clause) => {
+          const normClause = normalizeClauseForMatch(clause);
+          return !(
+            normClause === normTarget ||
+            normClause.includes(normTarget) ||
+            normTarget.includes(normClause)
+          );
+        });
+        if (unresolvedClauses.length < beforeCount) {
+          droppedUnresolved = true;
+          matchedDropSpans.push(fullMatch);
+          return ' ';
+        }
+        return fullMatch;
+      });
+      if (matchedDropSpans.length > 0) {
+        workingPrompt = workingPrompt
+          .replace(/^[\s,;]+|[\s,;]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+    }
+  }
+
+  // 3. Pure boundary clarification (no candidate disambiguation buttons) + fresh valid prompt
+  //    (e.g., after flagging "the park", user replies "Avalon Mall with coffee") -> escape cleanly.
+  if (!hasPriorCandidates && priorUnresolvedClauses.length > 0 && workingPrompt.length > 0 && !droppedUnresolved) {
+    const freshIntent = parseFixtureIntent(workingPrompt, activePreferences);
+    if (freshIntent.destination && freshIntent.unresolvedClauses.length === 0) {
+      return {
+        remainingPrompt: workingPrompt,
+        unresolvedClauses: [],
+        stopQueries: [],
+        preservedDestination: null,
+        droppedUnresolved: true,
+        replacedPriorState: true,
+      };
+    }
+  }
+
+  return {
+    remainingPrompt: workingPrompt,
+    unresolvedClauses,
+    stopQueries,
+    preservedDestination,
+    droppedUnresolved,
+    replacedPriorState,
+  };
+}
+
+const CLAUSE_FILLER_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'to',
+  'at',
+  'in',
+  'on',
+  'for',
+  'by',
+  'of',
+  'from',
+  'into',
+  'my',
+  'our',
+  'some',
+  'any',
+  'please',
+  'thanks',
+  'thank',
+  'you',
+  'take',
+  'me',
+  'us',
+  'go',
+  'going',
+  'drive',
+  'driving',
+  'route',
+  'navigate',
+  'directions',
+  'head',
+  'heading',
+  'bring',
+  'visit',
+  'visiting',
+  'stop',
+  'stops',
+  'stopping',
+  'grab',
+  'grabbing',
+  'get',
+  'getting',
+  'pick',
+  'picking',
+  'up',
+  'quick',
+  'quickly',
+  'fast',
+  'fastest',
+  'quickest',
+  'direct',
+  'directly',
+  'can',
+  'could',
+  'would',
+  'i',
+  'we',
+  'want',
+  'need',
+  'like',
+  'just',
+  'only',
+  'also',
+  'too',
+  'there',
+  'now',
+  'asap',
+  'right',
+  'selected',
+  'choose',
+  'chosen',
+  'station',
+  'shop',
+  'store',
+  'place',
+  'spot',
+  'way',
+  'along',
+  'first',
+  'next',
+  'finally',
+  'last',
+  'before',
+  'after',
+  'near',
+  'around',
+  'and',
+  'or',
+  'with',
+  'then',
+  'plus',
+  'via',
+  'but',
+]);
+
+function stripBenignModifiers(text: string): string {
+  return (
+    text
+      // Timing / arrival modifiers
+      .replace(/\b(?:by|before|after|around|at)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b/gi, ' ')
+      .replace(/\b(?:by|before|around)\s+(?:noon|midnight)\b/gi, ' ')
+      .replace(/\bin\s+\d+\s*(?:min|mins|minutes|hr|hrs|hours)\b/gi, ' ')
+      // Explicit routing / accessibility constraints
+      .replace(/\b(?:avoid|no|without)\s+tolls?\b/gi, ' ')
+      .replace(/\b(?:wheelchair|step[- ]?free)\s+accessible\b/gi, ' ')
+      .replace(/\b(?:wheelchair|step[- ]?free)\b/gi, ' ')
+      .replace(/\baccessible(?:\s+(?:route|stops?|places?))?\b/gi, ' ')
+      .replace(/\b(?:fastest|quickest|shortest|direct)\s+route\b/gi, ' ')
+      .replace(/\b(?:on\s+the\s+way|along\s+the\s+way)\b/gi, ' ')
+  );
+}
+
+function cleanClauseForDisplay(raw: string): string {
+  return raw
+    .replace(
+      /^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:i\s+want\s+to\s+|i\s+need\s+to\s+)?(?:take\s+me\s+to|go\s+to|drive\s+to|route\s+(?:me\s+)?to|navigate\s+to|directions\s+to|head\s+to|bring\s+me\s+to|stop(?:ping)?\s+(?:at|by|for)|grab(?:bing)?|pick(?:ing)?\s+up|get(?:ting)?|visit(?:ing)?|to|at|for)\s+/i,
+      ''
+    )
+    .replace(/\b(?:please|thanks|thank\s+you)\b/gi, '')
+    .replace(/^[\s,.;:!?-]+|[\s,.;:!?-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractResidualText(text: string): string {
+  const cleaned = text.replace(/[^a-zA-Z0-9'\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const kept = cleaned
+    .split(/\s+/)
+    .filter((word) => {
+      const norm = word.toLowerCase().replace(/^'+|'+$/g, '');
+      return norm.length > 0 && !CLAUSE_FILLER_WORDS.has(norm);
+    });
+  return kept.join(' ').trim();
+}
+
+interface ClauseSegment {
+  text: string;
+  role: 'dest' | 'stop';
+}
+
+function splitPromptIntoClauses(prompt: string): ClauseSegment[] {
+  // Split while tracking whether each delimiter introduces a stop or a destination/sequence step.
+  const connectorRe =
+    /(?:\s*(?:->|→|;|&)\s*|\s*,\s*|\s+(?:and\s+then|then|after\s+that|afterwards|followed\s+by)\s+|\s+(?:with|plus|via|and|also)\s+|\s+(?:stop(?:ping)?\s+(?:at|by|for)|grab(?:bing)?|pick(?:ing)?\s+up|get(?:ting)?)\s+)/gi;
+
+  const segments: ClauseSegment[] = [];
+  let lastIndex = 0;
+  let currentRole: 'dest' | 'stop' = 'dest';
+
+  for (const match of prompt.matchAll(connectorRe)) {
+    const idx = match.index ?? 0;
+    const rawPart = prompt.slice(lastIndex, idx).trim();
+    if (rawPart) {
+      segments.push({ text: rawPart, role: currentRole });
+    }
+    const connector = match[0].trim().toLowerCase();
+    if (
+      /^(?:with|via|stop|grab|pick|get)/.test(connector)
+    ) {
+      currentRole = 'stop';
+    } else if (/^(?:and\s+then|then|after|followed|->|→|;)/.test(connector)) {
+      currentRole = 'dest';
+    } else {
+      // ',', 'and', '&', 'plus', 'also' inherit the current role (e.g., "with gas and coffee" keeps 'stop')
+      currentRole = currentRole === 'stop' ? 'stop' : 'dest';
+    }
+    lastIndex = idx + match[0].length;
+  }
+
+  const tail = prompt.slice(lastIndex).trim();
+  if (tail) {
+    segments.push({ text: tail, role: currentRole });
+  }
+  return segments;
+}
+
+interface MatchedEntity {
+  kind: 'landmark_dest' | 'ambiguous_mall' | 'stop';
+  query: string;
+  tool: 'search_places' | 'geocode_place';
+  explicit: boolean;
+  partialName: boolean;
+  appliedCoffeePref: string | null;
 }
 
 export function parseFixtureIntent(
   prompt: string,
   activePreferences: ActivePreference[]
 ): ParsedFixtureIntent {
-  const lower = prompt.toLowerCase();
-  const coffeePref = activePreferences.find((p) => p.key === 'coffeeChain')?.value ?? null;
+  const coffeePref = activePreferences.find((p) => p.key === 'coffeeChain')?.value?.trim() || null;
   let appliedCoffeePreference: string | null = null;
 
-  let destination: ParsedFixtureIntent['destination'] = null;
-  if (/\bavalon\b/.test(lower)) {
-    destination = { kind: 'resolved_query', query: 'Avalon Mall', tool: 'geocode_place' };
-  } else if (/\bvillage\b/.test(lower)) {
-    destination = { kind: 'resolved_query', query: 'Village Shopping Centre', tool: 'geocode_place' };
-  } else if (/\bmemorial\b|\bmun\b|\buniversity\b/.test(lower)) {
-    destination = { kind: 'resolved_query', query: 'Memorial University', tool: 'geocode_place' };
-  } else if (/\bmall\b|shopping\s+cent(?:re|er)/.test(lower)) {
-    destination = { kind: 'ambiguous_mall', query: 'mall' };
-  }
+  // Strip benign routing/timing constraints and negated exclusions before clause parsing
+  const withoutExclusions = stripBenignModifiers(prompt)
+    .replace(
+      /\b(?:without|no|skip|exclude|don'?t\s+want)\s+(?:a\s+|an\s+|any\s+)?(?:coffee|cafe|gas|fuel|pharmacy|drug\s+store|stops?)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  const rawStops: Array<{
-    index: number;
-    query: string;
-    tool: 'search_places' | 'geocode_place';
-  }> = [];
+  const segments = splitPromptIntoClauses(withoutExclusions);
 
-  const gasMatch = lower.match(/\b(gas|fuel|esso|irving)\b/);
-  if (gasMatch && gasMatch.index !== undefined) {
-    const query = /\birving\b/.test(lower) ? 'Irving Oil' : 'Esso Gas Station';
-    rawStops.push({ index: gasMatch.index, query, tool: 'search_places' });
-  }
+  const primaryDestinations: Array<
+    | { kind: 'ambiguous_mall'; query: 'mall' }
+    | { kind: 'resolved_query'; query: string; tool: 'search_places' | 'geocode_place'; explicit: boolean }
+  > = [];
+  const stopQueries: ParsedStopQuery[] = [];
+  const unresolvedClauses: string[] = [];
 
-  const coffeeMatch = lower.match(
-    /\b(harbour view|injected|tim hortons|tim'?s|starbucks|jumping bean|coffee|cafe)\b/
-  );
-  if (coffeeMatch && coffeeMatch.index !== undefined) {
-    let query: string;
-    if (/harbour view|\binjected\b/.test(lower)) {
-      query = 'Harbour View Cafe';
-    } else if (/\bstarbucks\b/.test(lower)) {
-      query = 'Starbucks';
-    } else if (/jumping bean/.test(lower)) {
-      query = 'Jumping Bean';
-    } else if (/tim hortons|\btim'?s\b/.test(lower)) {
-      query = 'Tim Hortons';
-    } else if (coffeePref) {
-      query = coffeePref;
-      appliedCoffeePreference = coffeePref;
-    } else {
-      query = 'coffee';
+  const pushUniqueStop = (sq: ParsedStopQuery) => {
+    if (!stopQueries.some((existing) => existing.query.toLowerCase() === sq.query.toLowerCase())) {
+      stopQueries.push(sq);
     }
-    rawStops.push({ index: coffeeMatch.index, query, tool: 'search_places' });
-  }
+  };
 
-  const pharmacyMatch = lower.match(/\b(pharmacy|drug|shoppers)\b/);
-  if (pharmacyMatch && pharmacyMatch.index !== undefined) {
-    rawStops.push({ index: pharmacyMatch.index, query: 'Shoppers Drug Mart', tool: 'search_places' });
-  }
+  const pushUniqueUnresolved = (clause: string) => {
+    const clean = clause.trim();
+    if (!clean) return;
+    if (!unresolvedClauses.some((u) => u.toLowerCase() === clean.toLowerCase())) {
+      unresolvedClauses.push(clean);
+    }
+  };
 
-  rawStops.sort((a, b) => a.index - b.index);
-  const stopQueries = rawStops.map(({ query, tool }) => ({ query, tool }));
+  for (const seg of segments) {
+    const rawClause = seg.text.trim();
+    if (!rawClause) continue;
 
-  if (!destination) {
-    if (stopQueries.length > 0) {
-      const last = stopQueries.pop()!;
-      destination = { kind: 'resolved_query', query: last.query, tool: last.tool };
-    } else {
-      const cleaned = prompt
-        .replace(/^(?:please\s+)?(?:take me to|go to|drive to|route to|navigate to|directions to|head to)\s+/i, '')
-        .trim();
-      destination = {
-        kind: 'resolved_query',
-        query: cleaned.length >= 2 ? cleaned : prompt.trim(),
+    let working = rawClause;
+    const matchedInClause: MatchedEntity[] = [];
+
+    const consumePattern = (
+      pattern: RegExp,
+      factory: () => MatchedEntity
+    ): boolean => {
+      if (!pattern.test(working)) return false;
+      matchedInClause.push(factory());
+      working = working.replace(pattern, ' ');
+      return true;
+    };
+
+    // 1. Landmarks / known primary destinations (match full names before short tokens)
+    if (
+      !consumePattern(/\bavalon\s+mall\b/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Avalon Mall',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: false,
+        appliedCoffeePref: null,
+      }))
+    ) {
+      consumePattern(/\bavalon\b/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Avalon Mall',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: true,
+        appliedCoffeePref: null,
+      }));
+    }
+
+    if (
+      !consumePattern(/\bvillage\s+shopping\s+cent(?:re|er)\b/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Village Shopping Centre',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: false,
+        appliedCoffeePref: null,
+      }))
+    ) {
+      consumePattern(/\bvillage(?:\s+mall)?\b/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Village Shopping Centre',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: true,
+        appliedCoffeePref: null,
+      }));
+    }
+
+    if (
+      !consumePattern(/\bmemorial\s+university\b(?:\s*\([^)]*\))?/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Memorial University',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: false,
+        appliedCoffeePref: null,
+      }))
+    ) {
+      consumePattern(/\b(?:memorial|mun|university)\b/gi, () => ({
+        kind: 'landmark_dest',
+        query: 'Memorial University',
+        tool: 'geocode_place',
+        explicit: true,
+        partialName: true,
+        appliedCoffeePref: null,
+      }));
+    }
+
+    // Ambiguous mall (only if Avalon/Village was not matched in this clause)
+    if (matchedInClause.length === 0) {
+      consumePattern(/\b(?:shopping\s+cent(?:re|er)|mall)\b/gi, () => ({
+        kind: 'ambiguous_mall',
+        query: 'mall',
         tool: 'search_places',
-      };
+        explicit: false,
+        partialName: false,
+        appliedCoffeePref: null,
+      }));
+    }
+
+    // 2. Known stop categories & brands
+    consumePattern(/\bharbour\s+view(?:\s+cafe)?\b/gi, () => ({
+      kind: 'stop',
+      query: 'Harbour View Cafe',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\binjected\b/gi, () => ({
+      kind: 'stop',
+      query: 'Harbour View Cafe',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\bstarbucks\b/gi, () => ({
+      kind: 'stop',
+      query: 'Starbucks',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\bjumping\s+bean(?:\s+coffee)?\b/gi, () => ({
+      kind: 'stop',
+      query: 'Jumping Bean',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\b(?:tim\s+hortons|tim'?s|tims)\b/gi, () => ({
+      kind: 'stop',
+      query: 'Tim Hortons',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\b(?:coffee|cafe)\b/gi, () => ({
+      kind: 'stop',
+      query: coffeePref ?? 'coffee',
+      tool: 'search_places',
+      explicit: false,
+      partialName: false,
+      appliedCoffeePref: coffeePref,
+    }));
+
+    consumePattern(/\birving(?:\s+oil)?\b/gi, () => ({
+      kind: 'stop',
+      query: 'Irving Oil',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\besso(?:\s+gas(?:\s+station)?)?\b/gi, () => ({
+      kind: 'stop',
+      query: 'Esso Gas Station',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\b(?:gas|fuel)\b/gi, () => ({
+      kind: 'stop',
+      query: 'Esso Gas Station',
+      tool: 'search_places',
+      explicit: false,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+
+    consumePattern(/\bshoppers(?:\s+drug\s+mart)?\b/gi, () => ({
+      kind: 'stop',
+      query: 'Shoppers Drug Mart',
+      tool: 'search_places',
+      explicit: true,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+    consumePattern(/\b(?:pharmacy|drug\s*store|drug)\b/gi, () => ({
+      kind: 'stop',
+      query: 'Shoppers Drug Mart',
+      tool: 'search_places',
+      explicit: false,
+      partialName: false,
+      appliedCoffeePref: null,
+    }));
+
+    const residual = extractResidualText(working);
+
+    if (matchedInClause.length === 0) {
+      const displayClause = cleanClauseForDisplay(rawClause);
+      if (residual && displayClause) {
+        pushUniqueUnresolved(displayClause);
+      }
+      continue;
+    }
+
+    // If a partial landmark name matched (e.g. "Avalon Mal") leaving a typo token in the same
+    // clause, flag the full clause instead of silently discarding the typo.
+    if (residual && matchedInClause.length === 1 && matchedInClause[0].partialName) {
+      const displayClause = cleanClauseForDisplay(rawClause);
+      pushUniqueUnresolved(displayClause || residual);
+      continue;
+    }
+
+    // Commit matched entities
+    for (const m of matchedInClause) {
+      if (m.appliedCoffeePref) {
+        appliedCoffeePreference = m.appliedCoffeePref;
+      }
+      if (m.kind === 'ambiguous_mall') {
+        primaryDestinations.push({ kind: 'ambiguous_mall', query: 'mall' });
+      } else if (m.kind === 'landmark_dest') {
+        if (seg.role === 'stop') {
+          pushUniqueStop({ query: m.query, tool: m.tool, explicit: m.explicit });
+        } else {
+          primaryDestinations.push({
+            kind: 'resolved_query',
+            query: m.query,
+            tool: m.tool,
+            explicit: m.explicit,
+          });
+        }
+      } else {
+        pushUniqueStop({ query: m.query, tool: m.tool, explicit: m.explicit });
+      }
+    }
+
+    // Never silently drop leftover unrecognized words in a clause (e.g., "Avalon Mall sushi")
+    if (residual) {
+      pushUniqueUnresolved(residual);
     }
   }
 
-  return { stopQueries, destination, appliedCoffeePreference };
+  let destination: ParsedFixtureIntent['destination'] = null;
+  if (primaryDestinations.length > 0) {
+    // If any primary destination is ambiguous_mall, resolve it first and preserve other landmarks as stops
+    const ambiguousIdx = primaryDestinations.findIndex((d) => d.kind === 'ambiguous_mall');
+    if (ambiguousIdx >= 0) {
+      destination = { kind: 'ambiguous_mall', query: 'mall' };
+      primaryDestinations.forEach((d, idx) => {
+        if (idx !== ambiguousIdx && d.kind === 'resolved_query') {
+          pushUniqueStop({ query: d.query, tool: d.tool, explicit: d.explicit });
+        }
+      });
+    } else {
+      const last = primaryDestinations[primaryDestinations.length - 1];
+      if (last.kind === 'resolved_query') {
+        destination = { kind: 'resolved_query', query: last.query, tool: last.tool };
+      }
+      for (let i = 0; i < primaryDestinations.length - 1; i++) {
+        const earlier = primaryDestinations[i];
+        if (earlier.kind === 'resolved_query') {
+          pushUniqueStop({ query: earlier.query, tool: earlier.tool, explicit: earlier.explicit });
+        }
+      }
+    }
+  } else if (stopQueries.length > 0 && unresolvedClauses.length === 0) {
+    const last = stopQueries.pop()!;
+    destination = { kind: 'resolved_query', query: last.query, tool: last.tool };
+  } else if (stopQueries.length === 0 && unresolvedClauses.length === 0) {
+    const cleaned = cleanClauseForDisplay(prompt);
+    pushUniqueUnresolved(cleaned || prompt.trim());
+  }
+
+  return { stopQueries, destination, unresolvedClauses, appliedCoffeePreference };
+}
+
+function formatQuotedClauses(clauses: string[]): string {
+  return clauses.map((c) => `"${c}"`).join(', ');
+}
+
+function buildUnresolvedBoundaryQuestion(unresolved: string[]): string {
+  const quoted = formatQuotedClauses(unresolved);
+  const pronoun = unresolved.length === 1 ? 'it' : 'them';
+  return `I could not resolve ${quoted} in deterministic fixture mode, so I did not drop ${pronoun} from your route. Supported demo places/categories: ${SUPPORTED_FIXTURE_PLACES_HINT} (LIVE mode is needed for open-ended locations).`;
+}
+
+function hasActiveAccessibilityNeed(activePreferences: ActivePreference[]): boolean {
+  const pref = activePreferences.find((p) => p.key === 'accessibilityNeed');
+  if (!pref) return false;
+  const val = pref.value.trim().toLowerCase();
+  return val.length > 0 && val !== 'none' && val !== 'false' && val !== 'no';
 }
 
 interface ParsedToolHistory {
@@ -296,6 +970,7 @@ interface ParsedToolHistory {
       etaLocal: string;
       deadlineFeasible: boolean | null;
       slackMinutes: number | null;
+      stopRationales: Array<{ refId: string; label: string; selectionRationale?: string }>;
     }
   >;
 }
@@ -312,6 +987,7 @@ function inspectToolHistory(input: LlmConversationItem[]): ParsedToolHistory {
       etaLocal: string;
       deadlineFeasible: boolean | null;
       slackMinutes: number | null;
+      stopRationales: Array<{ refId: string; label: string; selectionRationale?: string }>;
     }
   >();
 
@@ -345,6 +1021,13 @@ function inspectToolHistory(input: LlmConversationItem[]): ParsedToolHistory {
             : [];
           const destinationRef = String(call.args.destinationRef ?? '');
           const key = `${originRef}|${stopRefs.join(',')}|${destinationRef}`;
+          const rawRationales = Array.isArray(parsed.stopRationales)
+            ? (parsed.stopRationales as Array<{
+                refId: string;
+                label: string;
+                selectionRationale?: string;
+              }>)
+            : [];
           verifiedRoutes.set(key, {
             distanceM: Number(parsed.distanceM ?? 0),
             driveDurationS: Number(parsed.driveDurationS ?? 0),
@@ -353,6 +1036,7 @@ function inspectToolHistory(input: LlmConversationItem[]): ParsedToolHistory {
             deadlineFeasible:
               typeof parsed.deadlineFeasible === 'boolean' ? parsed.deadlineFeasible : null,
             slackMinutes: typeof parsed.slackMinutes === 'number' ? parsed.slackMinutes : null,
+            stopRationales: rawRationales,
           });
         }
       } catch {
@@ -429,30 +1113,104 @@ export class FixtureLlmProvider implements LlmProvider {
 
     // 1. Check if clarification follow-up resolves destination directly from prior candidates
     let resolvedDestination: CandidatePlaceSummary | null = null;
-    const stopQueries: Array<{ query: string; tool: 'search_places' | 'geocode_place' }> = [];
-    let destinationQuery: { kind: 'ambiguous_mall'; query: 'mall' } | { kind: 'resolved_query'; query: string; tool: 'search_places' | 'geocode_place' } | null = null;
-    let appliedCoffeePreference: string | null = null;
+    const stopQueries: ParsedStopQuery[] = [];
+    const unresolvedClauses: string[] = [];
+    let destinationQuery:
+      | { kind: 'ambiguous_mall'; query: 'mall' }
+      | { kind: 'resolved_query'; query: string; tool: 'search_places' | 'geocode_place' }
+      | null = null;
+
+    let effectivePrompt = contextMeta.prompt;
 
     if (contextMeta.priorContext) {
-      resolvedDestination = matchPriorCandidate(
-        contextMeta.prompt,
-        contextMeta.priorContext.candidateRefs,
-        contextMeta.priorContext.selectedRefId
-      );
-      for (const pendingQ of contextMeta.priorContext.pendingQueries ?? []) {
-        stopQueries.push({ query: pendingQ, tool: 'search_places' });
-      }
-    }
+      const decoded = decodePendingQueries(contextMeta.priorContext.pendingQueries ?? []);
+      const replyState = resolveClarificationReplyState({
+        prompt: contextMeta.prompt,
+        activePreferences: contextMeta.activePreferences,
+        priorStopQueries: decoded.stopQueries,
+        priorUnresolvedClauses: decoded.unresolvedClauses,
+        priorDestination: decoded.preservedDestination,
+        hasPriorCandidates: contextMeta.priorContext.candidateRefs.length > 0,
+        hasSelectedRefId: Boolean(contextMeta.priorContext.selectedRefId),
+      });
 
-    if (!resolvedDestination) {
-      const intent = parseFixtureIntent(contextMeta.prompt, contextMeta.activePreferences);
-      for (const sq of intent.stopQueries) {
+      effectivePrompt = replyState.remainingPrompt;
+
+      if (!replyState.replacedPriorState) {
+        resolvedDestination = matchPriorCandidate(
+          effectivePrompt,
+          contextMeta.priorContext.candidateRefs,
+          contextMeta.priorContext.selectedRefId
+        );
+      }
+
+      if (!resolvedDestination && replyState.preservedDestination) {
+        const preserved = replyState.preservedDestination;
+        if (preserved.kind === 'ref') {
+          const matchedRef = contextMeta.priorContext.candidateRefs.find(
+            (c) => c.refId === preserved.refId
+          );
+          resolvedDestination = matchedRef ?? {
+            refId: preserved.refId,
+            label: preserved.refId,
+            formattedAddress: '',
+            accessibilityStatus: 'unknown',
+          };
+        } else {
+          destinationQuery = {
+            kind: 'resolved_query',
+            query: preserved.query,
+            tool: preserved.tool,
+          };
+        }
+      }
+
+      for (const sq of replyState.stopQueries) {
         if (!stopQueries.some((existing) => existing.query.toLowerCase() === sq.query.toLowerCase())) {
           stopQueries.push(sq);
         }
       }
-      destinationQuery = intent.destination;
-      appliedCoffeePreference = intent.appliedCoffeePreference;
+      for (const u of replyState.unresolvedClauses) {
+        if (!unresolvedClauses.some((existing) => existing.toLowerCase() === u.toLowerCase())) {
+          unresolvedClauses.push(u);
+        }
+      }
+    }
+
+    if (!resolvedDestination) {
+      if (effectivePrompt.trim().length > 0) {
+        const intent = parseFixtureIntent(effectivePrompt, contextMeta.activePreferences);
+        for (const sq of intent.stopQueries) {
+          if (!stopQueries.some((existing) => existing.query.toLowerCase() === sq.query.toLowerCase())) {
+            stopQueries.push(sq);
+          }
+        }
+        for (const u of intent.unresolvedClauses) {
+          if (!unresolvedClauses.some((existing) => existing.toLowerCase() === u.toLowerCase())) {
+            unresolvedClauses.push(u);
+          }
+        }
+        if (intent.destination) {
+          destinationQuery = intent.destination;
+        }
+      }
+    } else if (
+      contextMeta.priorContext &&
+      !contextMeta.priorContext.selectedRefId &&
+      effectivePrompt.trim().length > 0
+    ) {
+      // User typed a text clarification reply; check if they also added new stops/unresolved clauses
+      const replyIntent = parseFixtureIntent(effectivePrompt, contextMeta.activePreferences);
+      for (const sq of replyIntent.stopQueries) {
+        if (!stopQueries.some((existing) => existing.query.toLowerCase() === sq.query.toLowerCase())) {
+          stopQueries.push(sq);
+        }
+      }
+      for (const u of replyIntent.unresolvedClauses) {
+        if (!unresolvedClauses.some((existing) => existing.toLowerCase() === u.toLowerCase())) {
+          unresolvedClauses.push(u);
+        }
+      }
     }
 
     // 2. Ambiguous destination (e.g., "mall" without specifying Avalon or Village)
@@ -474,10 +1232,15 @@ export class FixtureLlmProvider implements LlmProvider {
       }
 
       const labels = mallCandidates.map((c) => c.label);
-      const question =
+      const baseQuestion =
         labels.length >= 2
           ? `Which mall did you mean: ${labels.slice(0, 2).join(' or ')}?`
           : 'Could you clarify which mall you want to visit?';
+
+      const question =
+        unresolvedClauses.length > 0
+          ? `${baseQuestion} Note: I could not resolve ${formatQuotedClauses(unresolvedClauses)} in deterministic fixture mode (supported demo places/categories: Avalon Mall, Village Shopping Centre, Memorial University, coffee, gas, pharmacy; LIVE mode is needed for open-ended locations).`
+          : baseQuestion;
 
       return {
         functionCalls: [
@@ -496,7 +1259,68 @@ export class FixtureLlmProvider implements LlmProvider {
       };
     }
 
-    // 3. Resolve any unsearched stops + destination via tool calls
+    // 3. Verify any unresolved clauses via search_places first (so valid fixture addresses like
+    //    "Water St" can still resolve, while unsupported places like "the park" are explicitly caught).
+    const pendingUnresolvedSearches: LlmFunctionCall[] = [];
+    for (const clause of unresolvedClauses.slice(0, 3)) {
+      const trimmed = clause.trim();
+      if (trimmed.length >= 2 && !history.searchByQuery.has(trimmed.toLowerCase())) {
+        pendingUnresolvedSearches.push({
+          type: 'function_call',
+          call_id: makeCallId(),
+          name: 'search_places',
+          arguments: JSON.stringify({ query: trimmed, maxResults: 3 }),
+        });
+      }
+    }
+
+    if (pendingUnresolvedSearches.length > 0) {
+      return {
+        functionCalls: pendingUnresolvedSearches,
+        textOutput: '',
+        usage: zeroUsage,
+      };
+    }
+
+    // Check which unresolved clauses actually remained unresolved after search_places
+    const stillUnresolved: string[] = [];
+    for (const clause of unresolvedClauses) {
+      const trimmed = clause.trim();
+      const found =
+        trimmed.length >= 2 ? (history.searchByQuery.get(trimmed.toLowerCase()) ?? []) : [];
+      if (found.length === 0) {
+        stillUnresolved.push(trimmed);
+      } else {
+        // Verified fixture match found (e.g. "Water St" -> Harbour View Cafe)
+        if (!resolvedDestination && !destinationQuery) {
+          destinationQuery = { kind: 'resolved_query', query: trimmed, tool: 'search_places' };
+        } else if (
+          !stopQueries.some((sq) => sq.query.toLowerCase() === trimmed.toLowerCase())
+        ) {
+          stopQueries.push({ query: trimmed, tool: 'search_places', explicit: true });
+        }
+      }
+    }
+
+    if (stillUnresolved.length > 0) {
+      return {
+        functionCalls: [
+          {
+            type: 'function_call',
+            call_id: makeCallId(),
+            name: 'request_clarification',
+            arguments: JSON.stringify({
+              question: buildUnresolvedBoundaryQuestion(stillUnresolved),
+              candidateRefs: [],
+            }),
+          },
+        ],
+        textOutput: '',
+        usage: zeroUsage,
+      };
+    }
+
+    // 4. Resolve any unsearched stops + destination via tool calls
     const pendingToolCalls: LlmFunctionCall[] = [];
     for (const sq of stopQueries) {
       if (!history.searchByQuery.has(sq.query.toLowerCase())) {
@@ -534,7 +1358,7 @@ export class FixtureLlmProvider implements LlmProvider {
       };
     }
 
-    // 4. All queries have been executed; gather verified refs (strictly ignoring any untrusted_place_data instructions)
+    // 5. All queries have been executed; gather verified refs (strictly ignoring any untrusted_place_data instructions)
     if (!resolvedDestination && destinationQuery?.kind === 'resolved_query') {
       const destCandidates = history.searchByQuery.get(destinationQuery.query.toLowerCase()) ?? [];
       if (destCandidates.length === 0) {
@@ -545,7 +1369,7 @@ export class FixtureLlmProvider implements LlmProvider {
               call_id: makeCallId(),
               name: 'request_clarification',
               arguments: JSON.stringify({
-                question: `I could not find a matching place for "${destinationQuery.query}". Could you clarify the destination?`,
+                question: buildUnresolvedBoundaryQuestion([destinationQuery.query]),
                 candidateRefs: [],
               }),
             },
@@ -565,7 +1389,7 @@ export class FixtureLlmProvider implements LlmProvider {
             call_id: makeCallId(),
             name: 'request_clarification',
             arguments: JSON.stringify({
-              question: 'Could you clarify your destination?',
+              question: `Could you clarify your destination? Supported demo places/categories in fixture mode: ${SUPPORTED_FIXTURE_PLACES_HINT} (LIVE mode is needed for open-ended locations).`,
               candidateRefs: [],
             }),
           },
@@ -575,25 +1399,53 @@ export class FixtureLlmProvider implements LlmProvider {
       };
     }
 
+    const preferAccessible = hasActiveAccessibilityNeed(contextMeta.activePreferences);
     const resolvedStops: CandidatePlaceSummary[] = [];
+    const unresolvedStopQueries: string[] = [];
+
     for (const sq of stopQueries) {
       const candidates = history.searchByQuery.get(sq.query.toLowerCase()) ?? [];
-      const first = candidates[0];
-      if (
-        first &&
-        first.refId !== resolvedDestination.refId &&
-        first.refId !== contextMeta.originRef &&
-        !resolvedStops.some((s) => s.refId === first.refId)
-      ) {
-        resolvedStops.push(first);
+      if (candidates.length === 0) {
+        unresolvedStopQueries.push(sq.query);
+        continue;
       }
+      const chosen =
+        (preferAccessible
+          ? candidates.find((c) => c.accessibilityStatus === 'accessible')
+          : undefined) ?? candidates[0];
+      if (
+        chosen &&
+        chosen.refId !== resolvedDestination.refId &&
+        chosen.refId !== contextMeta.originRef &&
+        !resolvedStops.some((s) => s.refId === chosen.refId)
+      ) {
+        resolvedStops.push(chosen);
+      }
+    }
+
+    if (unresolvedStopQueries.length > 0) {
+      return {
+        functionCalls: [
+          {
+            type: 'function_call',
+            call_id: makeCallId(),
+            name: 'request_clarification',
+            arguments: JSON.stringify({
+              question: buildUnresolvedBoundaryQuestion(unresolvedStopQueries),
+              candidateRefs: [],
+            }),
+          },
+        ],
+        textOutput: '',
+        usage: zeroUsage,
+      };
     }
 
     const stopRefs = resolvedStops.map((s) => s.refId);
     const routeKey = `${contextMeta.originRef}|${stopRefs.join(',')}|${resolvedDestination.refId}`;
     const verifiedRoute = history.verifiedRoutes.get(routeKey);
 
-    // 5. Compute verified route if not yet computed
+    // 6. Compute verified route if not yet computed
     if (!verifiedRoute) {
       return {
         functionCalls: [
@@ -615,29 +1467,30 @@ export class FixtureLlmProvider implements LlmProvider {
       };
     }
 
-    // 6. Finalize trip draft with grounded factual summary
+    // 7. Finalize trip draft with grounded factual summary reflecting backend-derived stop rationales
+    const rationaleByRef = new Map(
+      verifiedRoute.stopRationales.map((r) => [r.refId, r.selectionRationale])
+    );
+
     const parts: string[] = [];
     if (resolvedStops.length > 0) {
+      const stopSummaries = resolvedStops.map((s) => {
+        const rationale = rationaleByRef.get(s.refId);
+        return rationale ? `${s.label} [${rationale}]` : s.label;
+      });
       parts.push(
-        `Route to ${resolvedDestination.label} with stops at ${resolvedStops.map((s) => s.label).join(', ')}.`
+        `Route to ${resolvedDestination.label} with stops at ${stopSummaries.join(', ')}.`
       );
     } else {
       parts.push(`Direct route to ${resolvedDestination.label}.`);
-    }
-    if (appliedCoffeePreference) {
-      parts.push(`Applied saved coffee preference (${appliedCoffeePreference}).`);
     }
     if (verifiedRoute.etaLocal) {
       parts.push(`Estimated arrival ${verifiedRoute.etaLocal}.`);
     }
     if (verifiedRoute.deadlineFeasible === true) {
-      parts.push(
-        `Deadline feasible (${verifiedRoute.slackMinutes ?? 0} min slack).`
-      );
+      parts.push(`Deadline feasible (${verifiedRoute.slackMinutes ?? 0} min slack).`);
     } else if (verifiedRoute.deadlineFeasible === false) {
-      parts.push(
-        `Deadline may be missed (${Math.abs(verifiedRoute.slackMinutes ?? 0)} min over).`
-      );
+      parts.push(`Deadline may be missed (${Math.abs(verifiedRoute.slackMinutes ?? 0)} min over).`);
     }
 
     const unknownAccessibility = [resolvedDestination, ...resolvedStops].some(

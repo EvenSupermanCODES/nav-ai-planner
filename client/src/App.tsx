@@ -76,6 +76,9 @@ export function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [accountEpoch, setAccountEpoch] = useState<number>(0);
+  const accountSeqRef = useRef<number>(0);
+  const accountAbortRef = useRef<AbortController | null>(null);
 
   // Navigation tabs & planner mode
   const [activeTab, setActiveTab] = useState<SidebarTab>('plan');
@@ -97,6 +100,7 @@ export function App() {
   const [aiPrompt, setAiPrompt] = useState<string>('');
   const [aiBusy, setAiBusy] = useState<boolean>(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiOriginPrompt, setAiOriginPrompt] = useState<string | null>(null);
   const [aiClarification, setAiClarification] = useState<AiClarifyingPlanResponse | null>(null);
   const [aiReplyText, setAiReplyText] = useState<string>('');
   const [aiFallback, setAiFallback] = useState<AiFallbackManualResponse | null>(null);
@@ -151,28 +155,37 @@ export function App() {
   const clearDraftWorkspace = useCallback(() => {
     planRequestSeqRef.current += 1;
     setOrigin(null);
+    setGpsBusy(false);
+    setSavedOriginBusyId(null);
     setGpsFallbackBanner(null);
     setShowManualOrigin(false);
     setOriginQuery('');
     setOriginCandidates([]);
+    setOriginSearchBusy(false);
     setOriginSearchError(null);
     setAiPrompt('');
+    setAiBusy(false);
     setAiError(null);
+    setAiOriginPrompt(null);
     setAiClarification(null);
     setAiReplyText('');
     setAiFallback(null);
     setDestQuery('');
     setDestCandidates([]);
+    setDestSearchBusy(false);
     setDestSearchError(null);
     setDestination(null);
     setStopQuery('');
     setStopCandidates([]);
+    setStopSearchBusy(false);
     setStopSearchError(null);
     setStops([]);
     setDeadlineLocal('');
     setPlanDraft(null);
+    setPlanBusy(false);
     setPlanError(null);
     setHistoryOptIn(false);
+    setConfirmBusy(false);
     setConfirmError(null);
     setConfirmNotice(null);
     setActiveTrip(null);
@@ -185,11 +198,21 @@ export function App() {
   }, []);
 
   const resetAllAccountState = useCallback(() => {
+    accountAbortRef.current?.abort();
+    accountAbortRef.current = new AbortController();
+    accountSeqRef.current += 1;
+    setAccountEpoch((prev) => prev + 1);
     clearDraftWorkspace();
+    setPlannerMode('ai');
+    setActiveTripLoading(false);
     setPreferences([]);
+    setPreferencesLoading(false);
     setSavedAddresses([]);
+    setSavedAddressesLoading(false);
     setTripHistory([]);
+    setHistoryLoading(false);
     setPrivacySummary(null);
+    setPrivacyLoading(false);
   }, [clearDraftWorkspace]);
 
   const invalidatePreview = useCallback(() => {
@@ -203,71 +226,104 @@ export function App() {
     setHistoryOptIn(false);
   }, []);
 
-  const hydrateActiveTrip = useCallback(async (signal?: AbortSignal) => {
-    setActiveTripLoading(true);
-    setActiveTripError(null);
-    try {
-      const res = await api.getActiveTrip(signal);
-      if (!signal?.aborted) {
-        setActiveTrip(res.trip);
+  const getActiveSignal = useCallback((externalSignal?: AbortSignal): AbortSignal => {
+    if (externalSignal) return externalSignal;
+    if (!accountAbortRef.current || accountAbortRef.current.signal.aborted) {
+      accountAbortRef.current = new AbortController();
+    }
+    return accountAbortRef.current.signal;
+  }, []);
+
+  const hydrateActiveTrip = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      const seq = accountSeqRef.current;
+      const signal = getActiveSignal(externalSignal);
+      setActiveTripLoading(true);
+      setActiveTripError(null);
+      try {
+        const res = await api.getActiveTrip(signal);
+        if (!signal.aborted && accountSeqRef.current === seq) {
+          setActiveTrip(res.trip);
+        }
+      } catch (err) {
+        if (signal.aborted || accountSeqRef.current !== seq) return;
+        setActiveTripError(err instanceof Error ? err.message : 'Failed to load active trip.');
+      } finally {
+        if (!signal.aborted && accountSeqRef.current === seq) {
+          setActiveTripLoading(false);
+        }
       }
-    } catch (err) {
-      if (signal?.aborted) return;
-      setActiveTripError(err instanceof Error ? err.message : 'Failed to load active trip.');
-    } finally {
-      if (!signal?.aborted) {
-        setActiveTripLoading(false);
+    },
+    [getActiveSignal]
+  );
+
+  const hydratePreferences = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      const seq = accountSeqRef.current;
+      const signal = getActiveSignal(externalSignal);
+      setPreferencesLoading(true);
+      try {
+        const res = await api.getPreferences(signal);
+        if (!signal.aborted && accountSeqRef.current === seq) setPreferences(res.preferences);
+      } catch {
+        if (!signal.aborted && accountSeqRef.current === seq) setPreferences([]);
+      } finally {
+        if (!signal.aborted && accountSeqRef.current === seq) setPreferencesLoading(false);
       }
-    }
-  }, []);
+    },
+    [getActiveSignal]
+  );
 
-  const hydratePreferences = useCallback(async (signal?: AbortSignal) => {
-    setPreferencesLoading(true);
-    try {
-      const res = await api.getPreferences(signal);
-      if (!signal?.aborted) setPreferences(res.preferences);
-    } catch {
-      if (!signal?.aborted) setPreferences([]);
-    } finally {
-      if (!signal?.aborted) setPreferencesLoading(false);
-    }
-  }, []);
+  const hydrateSavedAddresses = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      const seq = accountSeqRef.current;
+      const signal = getActiveSignal(externalSignal);
+      setSavedAddressesLoading(true);
+      try {
+        const res = await api.getSavedAddresses(signal);
+        if (!signal.aborted && accountSeqRef.current === seq) setSavedAddresses(res.addresses);
+      } catch {
+        if (!signal.aborted && accountSeqRef.current === seq) setSavedAddresses([]);
+      } finally {
+        if (!signal.aborted && accountSeqRef.current === seq) setSavedAddressesLoading(false);
+      }
+    },
+    [getActiveSignal]
+  );
 
-  const hydrateSavedAddresses = useCallback(async (signal?: AbortSignal) => {
-    setSavedAddressesLoading(true);
-    try {
-      const res = await api.getSavedAddresses(signal);
-      if (!signal?.aborted) setSavedAddresses(res.addresses);
-    } catch {
-      if (!signal?.aborted) setSavedAddresses([]);
-    } finally {
-      if (!signal?.aborted) setSavedAddressesLoading(false);
-    }
-  }, []);
+  const hydrateTripHistory = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      const seq = accountSeqRef.current;
+      const signal = getActiveSignal(externalSignal);
+      setHistoryLoading(true);
+      try {
+        const res = await api.getTripHistory(signal);
+        if (!signal.aborted && accountSeqRef.current === seq) setTripHistory(res.trips);
+      } catch {
+        if (!signal.aborted && accountSeqRef.current === seq) setTripHistory([]);
+      } finally {
+        if (!signal.aborted && accountSeqRef.current === seq) setHistoryLoading(false);
+      }
+    },
+    [getActiveSignal]
+  );
 
-  const hydrateTripHistory = useCallback(async (signal?: AbortSignal) => {
-    setHistoryLoading(true);
-    try {
-      const res = await api.getTripHistory(signal);
-      if (!signal?.aborted) setTripHistory(res.trips);
-    } catch {
-      if (!signal?.aborted) setTripHistory([]);
-    } finally {
-      if (!signal?.aborted) setHistoryLoading(false);
-    }
-  }, []);
-
-  const hydratePrivacySummary = useCallback(async (signal?: AbortSignal) => {
-    setPrivacyLoading(true);
-    try {
-      const res = await api.getPrivacySummary(signal);
-      if (!signal?.aborted) setPrivacySummary(res);
-    } catch {
-      if (!signal?.aborted) setPrivacySummary(null);
-    } finally {
-      if (!signal?.aborted) setPrivacyLoading(false);
-    }
-  }, []);
+  const hydratePrivacySummary = useCallback(
+    async (externalSignal?: AbortSignal) => {
+      const seq = accountSeqRef.current;
+      const signal = getActiveSignal(externalSignal);
+      setPrivacyLoading(true);
+      try {
+        const res = await api.getPrivacySummary(signal);
+        if (!signal.aborted && accountSeqRef.current === seq) setPrivacySummary(res);
+      } catch {
+        if (!signal.aborted && accountSeqRef.current === seq) setPrivacySummary(null);
+      } finally {
+        if (!signal.aborted && accountSeqRef.current === seq) setPrivacyLoading(false);
+      }
+    },
+    [getActiveSignal]
+  );
 
   const hydrateAllUserData = useCallback(
     async (signal?: AbortSignal) => {
@@ -330,29 +386,40 @@ export function App() {
   const handleDemoLogin = async (username: 'alice' | 'bob') => {
     setAuthBusy(true);
     setAuthError(null);
+    resetAllAccountState();
+    const switchSeq = accountSeqRef.current;
     try {
       const res = await api.demoLogin(username);
-      resetAllAccountState();
+      if (accountSeqRef.current !== switchSeq) return;
       setUser(res.user);
       await hydrateAllUserData();
     } catch (err) {
+      if (accountSeqRef.current !== switchSeq) return;
       setAuthError(err instanceof Error ? err.message : 'Demo login failed.');
     } finally {
-      setAuthBusy(false);
+      if (accountSeqRef.current === switchSeq) {
+        setAuthBusy(false);
+      }
     }
   };
 
   const handleLogout = async () => {
     setAuthBusy(true);
     setAuthError(null);
+    resetAllAccountState();
+    setActiveTab('plan');
+    const switchSeq = accountSeqRef.current;
     try {
       await api.logout();
-      resetAllAccountState();
+      if (accountSeqRef.current !== switchSeq) return;
       setUser(null);
     } catch (err) {
+      if (accountSeqRef.current !== switchSeq) return;
       setAuthError(err instanceof Error ? err.message : 'Sign out failed.');
     } finally {
-      setAuthBusy(false);
+      if (accountSeqRef.current === switchSeq) {
+        setAuthBusy(false);
+      }
     }
   };
 
@@ -372,6 +439,7 @@ export function App() {
     setGpsFallbackBanner(null);
     setOriginSearchError(null);
     setConfirmNotice(null);
+    setAiOriginPrompt(null);
 
     if (!navigator.geolocation) {
       setShowManualOrigin(true);
@@ -382,9 +450,11 @@ export function App() {
       return;
     }
 
+    const sessionSeq = accountSeqRef.current;
     setGpsBusy(true);
     navigator.geolocation.getCurrentPosition(
       async (position) => {
+        if (accountSeqRef.current !== sessionSeq) return;
         const { latitude, longitude, accuracy } = position.coords;
         const roundedAccuracy = Number.isFinite(accuracy) ? Math.round(accuracy) : undefined;
 
@@ -404,6 +474,7 @@ export function App() {
             lng: longitude,
             accuracyM: roundedAccuracy,
           });
+          if (accountSeqRef.current !== sessionSeq) return;
           invalidatePreview();
           setOrigin({
             refId: saved.originRef,
@@ -412,20 +483,25 @@ export function App() {
             lng: saved.lng,
             source: 'gps',
           });
+          setAiOriginPrompt(null);
           setShowManualOrigin(false);
           setOriginCandidates([]);
           setGpsFallbackBanner(null);
         } catch (err) {
+          if (accountSeqRef.current !== sessionSeq) return;
           setShowManualOrigin(true);
           setGpsFallbackBanner(
             `${err instanceof Error ? err.message : 'Could not verify GPS origin.'} Use manual or saved origin below.`
           );
           setTimeout(() => manualOriginInputRef.current?.focus(), 0);
         } finally {
-          setGpsBusy(false);
+          if (accountSeqRef.current === sessionSeq) {
+            setGpsBusy(false);
+          }
         }
       },
       (geoErr) => {
+        if (accountSeqRef.current !== sessionSeq) return;
         setGpsBusy(false);
         setShowManualOrigin(true);
         let reason = 'Location could not be determined.';
@@ -450,12 +526,15 @@ export function App() {
   };
 
   const handleUseSavedAddressAsOrigin = async (address: SavedAddress, switchToPlanTab = false) => {
+    const sessionSeq = accountSeqRef.current;
     setSavedOriginBusyId(address.id);
     setOriginSearchError(null);
     setGpsFallbackBanner(null);
     setConfirmNotice(null);
+    setAiOriginPrompt(null);
     try {
       const minted = await api.savedAddressToRef(address.id);
+      if (accountSeqRef.current !== sessionSeq) return;
       invalidatePreview();
       setOrigin({
         refId: minted.refId,
@@ -465,18 +544,22 @@ export function App() {
         lng: minted.lng,
         source: 'saved',
       });
+      setAiOriginPrompt(null);
       setShowManualOrigin(false);
       setOriginCandidates([]);
       if (switchToPlanTab) {
         setActiveTab('plan');
       }
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setOriginSearchError(
         err instanceof Error ? err.message : 'Could not activate saved address as origin.'
       );
       throw err;
     } finally {
-      setSavedOriginBusyId(null);
+      if (accountSeqRef.current === sessionSeq) {
+        setSavedOriginBusyId(null);
+      }
     }
   };
 
@@ -488,18 +571,23 @@ export function App() {
       setOriginSearchError('Enter at least 2 characters to search for an origin.');
       return;
     }
+    const sessionSeq = accountSeqRef.current;
     setOriginSearchBusy(true);
     setOriginSearchError(null);
     try {
       const res = await api.resolvePlaces({ query: q, kind: 'geocode', maxResults: 5 });
+      if (accountSeqRef.current !== sessionSeq) return;
       setOriginCandidates(res.candidates);
       if (res.candidates.length === 0) {
         setOriginSearchError('No matching verified places found.');
       }
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setOriginSearchError(err instanceof Error ? err.message : 'Origin lookup failed.');
     } finally {
-      setOriginSearchBusy(false);
+      if (accountSeqRef.current === sessionSeq) {
+        setOriginSearchBusy(false);
+      }
     }
   };
 
@@ -513,6 +601,7 @@ export function App() {
       lng: candidate.lng,
       source: 'manual',
     });
+    setAiOriginPrompt(null);
     setOriginCandidates([]);
     setShowManualOrigin(false);
     setGpsFallbackBanner(null);
@@ -526,11 +615,15 @@ export function App() {
     selectedRefId?: string;
   }) => {
     if (!origin) {
-      setAiError('Select a verified origin (GPS, Manual, or Saved) before planning with AI.');
+      setAiError(null);
+      setAiOriginPrompt(
+        'Select a starting origin above (Use Browser GPS, Manual Origin, or a Saved address) before planning with AI.'
+      );
       return;
     }
     const cleanPrompt = params.prompt.trim();
     if (!cleanPrompt) {
+      setAiOriginPrompt(null);
       setAiError('Describe your trip (e.g., "Avalon Mall with gas & coffee").');
       return;
     }
@@ -544,10 +637,17 @@ export function App() {
     const requestSeq = ++planRequestSeqRef.current;
     setAiBusy(true);
     setAiError(null);
+    setAiOriginPrompt(null);
     setPlanError(null);
     setConfirmError(null);
     setConfirmNotice(null);
     setHistoryOptIn(false);
+
+    if (!params.draftId) {
+      setAiClarification(null);
+      setAiReplyText('');
+      setAiFallback(null);
+    }
 
     const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/St_Johns';
 
@@ -635,18 +735,23 @@ export function App() {
       setDestSearchError('Enter at least 2 characters to search for a destination.');
       return;
     }
+    const sessionSeq = accountSeqRef.current;
     setDestSearchBusy(true);
     setDestSearchError(null);
     try {
       const res = await api.resolvePlaces({ query: q, kind: 'geocode', maxResults: 5 });
+      if (accountSeqRef.current !== sessionSeq) return;
       setDestCandidates(res.candidates);
       if (res.candidates.length === 0) {
         setDestSearchError('No verified destination matched your query.');
       }
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setDestSearchError(err instanceof Error ? err.message : 'Destination lookup failed.');
     } finally {
-      setDestSearchBusy(false);
+      if (accountSeqRef.current === sessionSeq) {
+        setDestSearchBusy(false);
+      }
     }
   };
 
@@ -665,18 +770,23 @@ export function App() {
       setStopSearchError('Enter at least 2 characters to search for a stop.');
       return;
     }
+    const sessionSeq = accountSeqRef.current;
     setStopSearchBusy(true);
     setStopSearchError(null);
     try {
       const res = await api.resolvePlaces({ query: q, kind: 'search', maxResults: 5 });
+      if (accountSeqRef.current !== sessionSeq) return;
       setStopCandidates(res.candidates);
       if (res.candidates.length === 0) {
         setStopSearchError('No verified stops found for that query.');
       }
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setStopSearchError(err instanceof Error ? err.message : 'Stop search failed.');
     } finally {
-      setStopSearchBusy(false);
+      if (accountSeqRef.current === sessionSeq) {
+        setStopSearchBusy(false);
+      }
     }
   };
 
@@ -773,6 +883,7 @@ export function App() {
   // Confirm Trip (POST /api/trips/confirm with Idempotency-Key)
   const handleConfirmTrip = async () => {
     if (!planDraft) return;
+    const sessionSeq = accountSeqRef.current;
     setConfirmBusy(true);
     setConfirmError(null);
     try {
@@ -785,6 +896,7 @@ export function App() {
         },
         crypto.randomUUID()
       );
+      if (accountSeqRef.current !== sessionSeq) return;
       setPlanDraft(null);
       setAiClarification(null);
       setAiFallback(null);
@@ -798,23 +910,31 @@ export function App() {
       );
       await Promise.all([hydrateActiveTrip(), hydrateTripHistory(), hydratePrivacySummary()]);
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setConfirmError(err instanceof Error ? err.message : 'Could not confirm trip.');
     } finally {
-      setConfirmBusy(false);
+      if (accountSeqRef.current === sessionSeq) {
+        setConfirmBusy(false);
+      }
     }
   };
 
   // Active Trip Actions: Mark Stop Done, Complete Trip, Cancel Trip
   const handleCompleteStop = async (tripId: string, stopId: string) => {
+    const sessionSeq = accountSeqRef.current;
     setBusyStopId(stopId);
     setActiveTripError(null);
     try {
       const res = await api.completeTripStop(tripId, stopId);
+      if (accountSeqRef.current !== sessionSeq) return;
       setActiveTrip(res.trip);
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setActiveTripError(err instanceof Error ? err.message : 'Could not mark stop done.');
     } finally {
-      setBusyStopId(null);
+      if (accountSeqRef.current === sessionSeq) {
+        setBusyStopId(null);
+      }
     }
   };
 
@@ -852,10 +972,12 @@ export function App() {
   };
 
   const handleCompleteTrip = async (tripId: string) => {
+    const sessionSeq = accountSeqRef.current;
     setTripActionBusy('complete');
     setActiveTripError(null);
     try {
       const res = await api.completeTrip(tripId);
+      if (accountSeqRef.current !== sessionSeq) return;
       locationRequestSeqRef.current += 1;
       setLocationBusy(false);
       setLocationNotice(null);
@@ -867,17 +989,22 @@ export function App() {
       );
       await Promise.all([hydrateTripHistory(), hydratePrivacySummary()]);
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setActiveTripError(err instanceof Error ? err.message : 'Could not complete trip.');
     } finally {
-      setTripActionBusy(null);
+      if (accountSeqRef.current === sessionSeq) {
+        setTripActionBusy(null);
+      }
     }
   };
 
   const handleCancelTrip = async (tripId: string) => {
+    const sessionSeq = accountSeqRef.current;
     setTripActionBusy('cancel');
     setActiveTripError(null);
     try {
       const res = await api.cancelTrip(tripId);
+      if (accountSeqRef.current !== sessionSeq) return;
       locationRequestSeqRef.current += 1;
       setLocationBusy(false);
       setLocationNotice(null);
@@ -889,9 +1016,12 @@ export function App() {
       );
       await Promise.all([hydrateTripHistory(), hydratePrivacySummary()]);
     } catch (err) {
+      if (accountSeqRef.current !== sessionSeq) return;
       setActiveTripError(err instanceof Error ? err.message : 'Could not cancel trip.');
     } finally {
-      setTripActionBusy(null);
+      if (accountSeqRef.current === sessionSeq) {
+        setTripActionBusy(null);
+      }
     }
   };
 
@@ -902,6 +1032,12 @@ export function App() {
 
   const mapsMode = health?.mapsMode;
   const llmMode = health?.llmMode;
+
+  const deadlineIsPast = (() => {
+    if (!deadlineLocal.trim()) return false;
+    const parsed = new Date(deadlineLocal);
+    return !Number.isNaN(parsed.getTime()) && parsed.getTime() < Date.now();
+  })();
 
   const draftStopsWithCoords: MapMarkerPoint[] = stops
     .filter((s): s is SelectedStop & { lat: number; lng: number } =>
@@ -1250,6 +1386,9 @@ export function App() {
                                 onClick={() => {
                                   setAiPrompt(example);
                                   setAiError(null);
+                                  setAiClarification(null);
+                                  setAiReplyText('');
+                                  setAiFallback(null);
                                 }}
                               >
                                 {example}
@@ -1262,7 +1401,13 @@ export function App() {
                             rows={2}
                             maxLength={500}
                             value={aiPrompt}
-                            onChange={(e) => setAiPrompt(e.target.value)}
+                            onChange={(e) => {
+                              setAiPrompt(e.target.value);
+                              if (aiClarification) {
+                                setAiClarification(null);
+                                setAiReplyText('');
+                              }
+                            }}
                             placeholder="e.g., Avalon Mall with gas & coffee"
                           />
 
@@ -1294,14 +1439,26 @@ export function App() {
                                 </button>
                               )}
                             </div>
+                            {deadlineIsPast && (
+                              <div className="alert alert-warn" role="status">
+                                This arrival deadline is in the past — the planned route will be
+                                flagged as missing the deadline.
+                              </div>
+                            )}
                           </div>
+
+                          {aiOriginPrompt && !origin && (
+                            <div className="alert alert-warn" role="status">
+                              {aiOriginPrompt}
+                            </div>
+                          )}
 
                           {aiError && <div className="alert alert-danger">{aiError}</div>}
 
                           <button
                             type="submit"
                             className="btn btn-primary btn-sm btn-full"
-                            disabled={!origin || !aiPrompt.trim() || aiBusy}
+                            disabled={!aiPrompt.trim() || aiBusy}
                           >
                             {aiBusy ? 'Planning with AI...' : 'Plan with AI'}
                           </button>
@@ -1656,7 +1813,19 @@ export function App() {
                               </button>
                             )}
                           </div>
+                          {deadlineIsPast && (
+                            <div className="alert alert-warn" role="status">
+                              This arrival deadline is in the past — the planned route will be
+                              flagged as missing the deadline.
+                            </div>
+                          )}
                         </div>
+
+                        {!origin && destination && (
+                          <div className="alert alert-warn" role="status">
+                            Select a starting origin above before previewing your manual route.
+                          </div>
+                        )}
 
                         {planError && <div className="alert alert-danger">{planError}</div>}
 
@@ -1676,6 +1845,7 @@ export function App() {
                   {planDraft && (
                     <RoutePreviewCard
                       planDraft={planDraft}
+                      hasActiveTrip={Boolean(activeTrip)}
                       historyOptIn={historyOptIn}
                       onHistoryOptInChange={setHistoryOptIn}
                       confirmBusy={confirmBusy}
@@ -1704,6 +1874,7 @@ export function App() {
 
               {activeTab === 'history' && (
                 <HistorySavedTab
+                  key={`${user?.id ?? 'anon'}-${accountEpoch}`}
                   savedAddresses={savedAddresses}
                   savedLoading={savedAddressesLoading}
                   tripHistory={tripHistory}
@@ -1720,6 +1891,7 @@ export function App() {
 
               {activeTab === 'preferences' && (
                 <PreferencesPrivacyTab
+                  key={`${user?.id ?? 'anon'}-${accountEpoch}`}
                   preferences={preferences}
                   preferencesLoading={preferencesLoading}
                   privacySummary={privacySummary}

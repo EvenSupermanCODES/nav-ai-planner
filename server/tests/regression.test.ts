@@ -2,8 +2,11 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { ORCHESTRATOR_TOOLS, REGISTERED_TOOL_NAMES, executeToolCall, type ToolExecutionContext } from '../src/ai/tools.js';
 import { config } from '../src/config.js';
 import { pool, query } from '../src/db.js';
+import { fixtureMapsProvider } from '../src/maps/index.js';
+import { computeEtaSummary, formatDistanceKm, reconcileLegDistancesKm } from '../src/services/eta.js';
 
 type Agent = ReturnType<typeof request.agent>;
 
@@ -865,5 +868,772 @@ describe('Hariat Navigation AI — Server Regression Suite (Fixture + PostgreSQL
     );
     expect(storedTrip.rows[0].origin_lat).toBeCloseTo(MUN_COORDS.lat, 4);
     expect(storedTrip.rows[0].origin_lng).toBeCloseTo(MUN_COORDS.lng, 4);
+  });
+
+  it('TC-17 (Fix 1 — No Silent Clause Dropping Across Clarification): mall + coffee + park preserves mall clarification AND refuses to drop "the park" after selecting Avalon Mall', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    // Turn 1: Ambiguous mall + coffee + unsupported "the park"
+    const turn1 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'take me to the mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(turn1.status).toBe(200);
+    expect(turn1.body.status).toBe('clarifying');
+    expect(turn1.body.version).toBe(1);
+    expect(turn1.body.candidateRefs.length).toBeGreaterThanOrEqual(2);
+    expect(String(turn1.body.question)).toMatch(/mall/i);
+    expect(String(turn1.body.question)).toMatch(/the park/i);
+
+    const avalonCand = (
+      turn1.body.candidateRefs as Array<{ refId: string; label: string }>
+    ).find((c) => /Avalon Mall/i.test(c.label));
+    expect(avalonCand).toBeDefined();
+
+    // Turn 2 (button click via selectedRefId): MUST NOT silently drop "the park"
+    const turn2Selected = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: turn1.body.draft,
+      selectedRefId: avalonCand!.refId,
+      prompt: `Selected ${avalonCand!.label}`,
+      timezone: 'America/St_Johns',
+    });
+    expect(turn2Selected.status).toBe(200);
+    expect(turn2Selected.body.status).toBe('clarifying');
+    expect(turn2Selected.body.version).toBe(2);
+    expect(turn2Selected.body.preview).toBeUndefined();
+    expect(String(turn2Selected.body.question)).toMatch(/the park/i);
+    expect(String(turn2Selected.body.question)).toMatch(/fixture mode/i);
+    expect(String(turn2Selected.body.question)).toMatch(/LIVE mode/i);
+
+    // Also verify typed clarification reply on a fresh draft does not silently drop "the park"
+    const turn1Fresh = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'take me to the mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(turn1Fresh.status).toBe(200);
+    expect(turn1Fresh.body.status).toBe('clarifying');
+
+    const turn2Typed = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: turn1Fresh.body.draft,
+      prompt: 'Avalon Mall',
+      timezone: 'America/St_Johns',
+    });
+    expect(turn2Typed.status).toBe(200);
+    expect(turn2Typed.body.status).toBe('clarifying');
+    expect(String(turn2Typed.body.question)).toMatch(/the park/i);
+  });
+
+  it('TC-18 (Fix 1 — Single-Turn Chained Unresolved Clause): "Avalon Mall with coffee and then to the park" explicitly flags "the park" instead of returning a partial route', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    const res = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('clarifying');
+    expect(res.body.preview).toBeUndefined();
+    expect(String(res.body.question)).toMatch(/the park/i);
+    expect(String(res.body.question)).toMatch(/fixture mode/i);
+    expect(String(res.body.question)).toMatch(/Avalon Mall/i);
+    expect(String(res.body.question)).toMatch(/LIVE mode/i);
+  });
+
+  it('TC-19 (Fix 2 — Stop Selection Rationale Honesty): reflects saved preference ONLY when active, distinguishes explicit overrides, accessibility match, and default/nearest match', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    // 1. No saved preferences -> MUST NOT claim preference match
+    const noPrefRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a coffee stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(noPrefRes.status).toBe(200);
+    expect(noPrefRes.body.status).toBe('ready');
+    expect(noPrefRes.body.preview.stops).toHaveLength(1);
+    const noPrefRationale = String(noPrefRes.body.preview.stops[0].selectionRationale ?? '');
+    expect(noPrefRationale).toMatch(/^(Default|Nearest) verified match$/);
+    expect(noPrefRationale).not.toMatch(/saved preference/i);
+    expect(String(noPrefRes.body.summary)).not.toMatch(/saved preference/i);
+
+    // 2. Save coffeeChain preference -> generic coffee MUST report Matched saved preference
+    const savePref = await alice
+      .put('/api/preferences/coffeeChain')
+      .send({ value: 'Tim Hortons', consentConfirmed: true });
+    expect(savePref.status).toBe(200);
+
+    const withPrefRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a coffee stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(withPrefRes.status).toBe(200);
+    expect(withPrefRes.body.status).toBe('ready');
+    expect(withPrefRes.body.preview.stops[0].label).toMatch(/Tim Hortons/i);
+    expect(String(withPrefRes.body.preview.stops[0].selectionRationale)).toMatch(
+      /^Matched saved preference/
+    );
+
+    // 3. Explicit brand override (Starbucks) while Tim Hortons is saved -> Matched explicit request
+    const overrideRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a Starbucks stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(overrideRes.status).toBe(200);
+    expect(overrideRes.body.status).toBe('ready');
+    expect(overrideRes.body.preview.stops[0].label).toMatch(/Starbucks/i);
+    expect(overrideRes.body.preview.stops[0].selectionRationale).toBe('Matched explicit request');
+
+    // 4. Delete coffeeChain, enable accessibilityNeed -> accessible stop gets "Accessible match",
+    //    unknown-accessibility stop does NOT falsely claim "Accessible match".
+    const delCoffee = await alice.delete('/api/preferences/coffeeChain');
+    expect(delCoffee.status).toBe(204);
+    const saveAcc = await alice
+      .put('/api/preferences/accessibilityNeed')
+      .send({ value: 'wheelchair', consentConfirmed: true });
+    expect(saveAcc.status).toBe(200);
+
+    const accCoffeeRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a coffee stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(accCoffeeRes.status).toBe(200);
+    expect(accCoffeeRes.body.preview.stops[0].accessibilityStatus).toBe('accessible');
+    expect(accCoffeeRes.body.preview.stops[0].selectionRationale).toBe('Accessible match');
+
+    const accGasRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a gas stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(accGasRes.status).toBe(200);
+    expect(accGasRes.body.preview.stops[0].accessibilityStatus).toBe('unknown');
+    expect(String(accGasRes.body.preview.stops[0].selectionRationale)).not.toMatch(
+      /Accessible match/i
+    );
+  });
+
+  it('TC-20 (Fix 3 — Active Trip Destination Accessibility Consistency): preserves destination accessibility across confirm, active fetch, stop completion, and off-route reroute', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    // 1. Accessible destination (Avalon Mall) + unknown-accessibility stop (Esso)
+    const planRes = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a gas stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(planRes.status).toBe(200);
+    expect(planRes.body.status).toBe('ready');
+    expect(planRes.body.preview.destination.accessibilityStatus).toBe('accessible');
+
+    const confirmRes = await alice
+      .post('/api/trips/confirm')
+      .set('Idempotency-Key', 'tc20-dest-acc-0001')
+      .send({
+        draft: planRes.body.draft,
+        version: planRes.body.version,
+        confirmed: true,
+        historyOptIn: true,
+      });
+    expect(confirmRes.status).toBe(201);
+    const tripId = confirmRes.body.id as string;
+
+    const activeRes = await alice.get('/api/trips/active');
+    expect(activeRes.status).toBe(200);
+    expect(activeRes.body.trip.destination.label).toBe('Avalon Mall');
+    expect(activeRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+
+    const stopId = activeRes.body.trip.stops[0].id as string;
+    const stopDoneRes = await alice.post(`/api/trips/${tripId}/stops/${stopId}/complete`);
+    expect(stopDoneRes.status).toBe(200);
+    expect(stopDoneRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+
+    const rerouteRes = await alice.post(`/api/trips/${tripId}/location`).send({
+      lat: MUN_COORDS.lat + 0.003,
+      lng: MUN_COORDS.lng,
+      accuracyM: 12,
+      simulated: true,
+    });
+    expect(rerouteRes.status).toBe(200);
+    expect(rerouteRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+
+    // 2. Unknown-accessibility destination (Village Shopping Centre) stays 'unknown'
+    const villagePlan = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Village Shopping Centre',
+      timezone: 'America/St_Johns',
+    });
+    expect(villagePlan.status).toBe(200);
+    expect(villagePlan.body.preview.destination.accessibilityStatus).toBe('unknown');
+
+    const villageConfirm = await alice
+      .post('/api/trips/confirm')
+      .set('Idempotency-Key', 'tc20-dest-acc-0002')
+      .send({
+        draft: villagePlan.body.draft,
+        version: villagePlan.body.version,
+        confirmed: true,
+        historyOptIn: false,
+      });
+    expect(villageConfirm.status).toBe(201);
+
+    const activeVillage = await alice.get('/api/trips/active');
+    expect(activeVillage.status).toBe(200);
+    expect(activeVillage.body.trip.destination.label).toBe('Village Shopping Centre');
+    expect(activeVillage.body.trip.destination.accessibilityStatus).toBe('unknown');
+  });
+
+  it('TC-21 (Fix 5 — Reconciled Distance Rounding): summary km and per-leg km always reconcile cleanly without rounding contradiction', async () => {
+    // Repro case: 2677m (2.7 km) + 250m (0.3 km) = 2927m (2.9 km)
+    const repro = reconcileLegDistancesKm(2927, [2677, 250]);
+    expect(repro.totalKm).toBe('2.9 km');
+    expect(repro.legKms).toEqual(['2.7 km', '0.2 km']);
+    expect(repro.legTenths.reduce((a, b) => a + b, 0)).toBe(repro.totalTenths);
+
+    // 3-leg case where naive rounding drifts: 1240*3 = 3720m (3.7 km) vs 1.2*3 = 3.6 km
+    const threeLeg = reconcileLegDistancesKm(3720, [1240, 1240, 1240]);
+    expect(threeLeg.totalKm).toBe('3.7 km');
+    expect(threeLeg.legTenths.reduce((a, b) => a + b, 0)).toBe(37);
+
+    // End-to-end API preview verification (AI multi-stop)
+    const originRef = await createMunOrigin(alice);
+    const aiPlan = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Avalon Mall with a coffee stop',
+      timezone: 'America/St_Johns',
+    });
+    expect(aiPlan.status).toBe(200);
+    expect(aiPlan.body.status).toBe('ready');
+
+    const preview = aiPlan.body.preview as {
+      distanceM: number;
+      displayDistanceKm: string;
+      legs: Array<{ distanceM: number; displayDistanceKm: string }>;
+    };
+    expect(preview.displayDistanceKm).toBe(formatDistanceKm(preview.distanceM));
+    const parsedTotalTenths = Math.round(parseFloat(preview.displayDistanceKm) * 10);
+    const sumLegTenths = preview.legs.reduce(
+      (sum, leg) => sum + Math.round(parseFloat(leg.displayDistanceKm) * 10),
+      0
+    );
+    expect(sumLegTenths).toBe(parsedTotalTenths);
+  });
+
+  it('TC-22 (Adversarial Prompt Stress Check — 12 Off-Script Fixture Prompts): never silently drops requested stops or crashes', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    // 1. Chained "and then" with unsupported destination
+    const p1 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall then downtown',
+      timezone: 'America/St_Johns',
+    });
+    expect(p1.status).toBe(200);
+    expect(p1.body.status).toBe('clarifying');
+    expect(String(p1.body.question)).toMatch(/downtown/i);
+
+    // 2. Unsupported hospital stop
+    const p2 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Memorial University and stop at the hospital',
+      timezone: 'America/St_Johns',
+    });
+    expect(p2.status).toBe(200);
+    expect(p2.body.status).toBe('clarifying');
+    expect(String(p2.body.question)).toMatch(/hospital/i);
+
+    // 3. Unsupported airport destination
+    const p3 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Drive to the airport',
+      timezone: 'America/St_Johns',
+    });
+    expect(p3.status).toBe(200);
+    expect(p3.body.status).toBe('clarifying');
+    expect(String(p3.body.question)).toMatch(/airport/i);
+
+    // 4. Unsupported sushi stop
+    const p4 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall and grab sushi',
+      timezone: 'America/St_Johns',
+    });
+    expect(p4.status).toBe(200);
+    expect(p4.body.status).toBe('clarifying');
+    expect(String(p4.body.question)).toMatch(/sushi/i);
+
+    // 5. Typos in landmark & stop
+    const p5 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mal with cofee',
+      timezone: 'America/St_Johns',
+    });
+    expect(p5.status).toBe(200);
+    expect(p5.body.status).toBe('clarifying');
+    expect(String(p5.body.question)).toMatch(/Avalon Mal|cofee/i);
+
+    // 6. Empty/whitespace input -> 422 validation error (never 500)
+    const p6 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: '   ',
+      timezone: 'America/St_Johns',
+    });
+    expect(p6.status).toBe(422);
+
+    // 7. Gibberish input -> clean clarifying boundary response
+    const p7 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'asdfghjkl 99999 ???',
+      timezone: 'America/St_Johns',
+    });
+    expect(p7.status).toBe(200);
+    expect(p7.body.status).toBe('clarifying');
+    expect(String(p7.body.question)).toMatch(/asdfghjkl/i);
+
+    // 8. 1-character punctuation -> clean clarifying response (never 503 tool-loop)
+    const p8 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: '?',
+      timezone: 'America/St_Johns',
+    });
+    expect(p8.status).toBe(200);
+    expect(p8.body.status).toBe('clarifying');
+
+    // 9. Negated stop constraint ("without coffee") -> direct route with 0 stops
+    const p9 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall without coffee',
+      timezone: 'America/St_Johns',
+    });
+    expect(p9.status).toBe(200);
+    expect(p9.body.status).toBe('ready');
+    expect(p9.body.preview.destination.label).toBe('Avalon Mall');
+    expect(p9.body.preview.stops).toHaveLength(0);
+
+    // 10. Benign routing + timing modifiers ("avoid tolls", "by 5pm") don't trigger false unresolved
+    const p10 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee, avoid tolls, by 5pm',
+      timezone: 'America/St_Johns',
+    });
+    expect(p10.status).toBe(200);
+    expect(p10.body.status).toBe('ready');
+    expect(p10.body.preview.destination.label).toBe('Avalon Mall');
+    expect(p10.body.preview.stops).toHaveLength(1);
+
+    // 11. Chained known destinations ("Memorial University and then Avalon Mall") -> 1 stop + dest
+    const p11 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Take me to Village Shopping Centre and then Avalon Mall',
+      timezone: 'America/St_Johns',
+    });
+    expect(p11.status).toBe(200);
+    expect(p11.body.status).toBe('ready');
+    expect(p11.body.preview.stops).toHaveLength(1);
+    expect(p11.body.preview.stops[0].label).toBe('Village Shopping Centre');
+    expect(p11.body.preview.destination.label).toBe('Avalon Mall');
+
+    // 12. Preference active vs cleared on generic coffee
+    const setPref = await alice
+      .put('/api/preferences/coffeeChain')
+      .send({ value: 'Jumping Bean', consentConfirmed: true });
+    expect(setPref.status).toBe(200);
+
+    const p12Active = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee',
+      timezone: 'America/St_Johns',
+    });
+    expect(p12Active.status).toBe(200);
+    expect(p12Active.body.status).toBe('ready');
+    expect(p12Active.body.preview.stops[0].label).toMatch(/Jumping Bean/i);
+    expect(String(p12Active.body.preview.stops[0].selectionRationale)).toMatch(
+      /^Matched saved preference/
+    );
+
+    const clearPref = await alice.delete('/api/preferences/coffeeChain');
+    expect(clearPref.status).toBe(204);
+
+    const p12Cleared = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee',
+      timezone: 'America/St_Johns',
+    });
+    expect(p12Cleared.status).toBe(200);
+    expect(p12Cleared.body.status).toBe('ready');
+    expect(String(p12Cleared.body.preview.stops[0].selectionRationale)).not.toMatch(
+      /saved preference/i
+    );
+  });
+
+  it('TC-23 (Audit 1 — Clarification Multi-Turn Escape & Explicit Drop): supports "skip the park", "just Avalon Mall", and fresh prompt reset without looping on __unresolved__:the park', async () => {
+    const originRef = await createMunOrigin(alice);
+
+    // 1. Single-turn boundary clarification -> explicit drop "skip the park" preserves Avalon Mall + coffee
+    const boundary1 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(boundary1.status).toBe(200);
+    expect(boundary1.body.status).toBe('clarifying');
+    expect(String(boundary1.body.question)).toMatch(/the park/i);
+
+    const skipReply = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: boundary1.body.draft,
+      prompt: 'skip the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(skipReply.status).toBe(200);
+    expect(skipReply.body.status).toBe('ready');
+    expect(skipReply.body.preview.destination.label).toBe('Avalon Mall');
+    expect(skipReply.body.preview.stops).toHaveLength(1);
+
+    // 2. Single-turn boundary clarification -> explicit restriction "just Avalon Mall" routes directly to Avalon Mall
+    const boundary2 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(boundary2.status).toBe(200);
+    expect(boundary2.body.status).toBe('clarifying');
+
+    const justReply = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: boundary2.body.draft,
+      prompt: 'just Avalon Mall',
+      timezone: 'America/St_Johns',
+    });
+    expect(justReply.status).toBe(200);
+    expect(justReply.body.status).toBe('ready');
+    expect(justReply.body.preview.destination.label).toBe('Avalon Mall');
+    expect(justReply.body.preview.stops).toHaveLength(0);
+
+    // 3. Multi-turn mall disambiguation + park -> pick Avalon Mall (still clarifies park) -> "skip the park" resolves cleanly
+    const mallPark1 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'take me to the mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(mallPark1.status).toBe(200);
+    expect(mallPark1.body.status).toBe('clarifying');
+    const avalonCand = (
+      mallPark1.body.candidateRefs as Array<{ refId: string; label: string }>
+    ).find((c) => /Avalon Mall/i.test(c.label));
+    expect(avalonCand).toBeDefined();
+
+    const mallPark2 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: mallPark1.body.draft,
+      selectedRefId: avalonCand!.refId,
+      prompt: `Selected ${avalonCand!.label}`,
+      timezone: 'America/St_Johns',
+    });
+    expect(mallPark2.status).toBe(200);
+    expect(mallPark2.body.status).toBe('clarifying');
+    expect(String(mallPark2.body.question)).toMatch(/the park/i);
+
+    const mallPark3 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: mallPark2.body.draft,
+      prompt: 'skip the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(mallPark3.status).toBe(200);
+    expect(mallPark3.body.status).toBe('ready');
+    expect(mallPark3.body.preview.destination.label).toBe('Avalon Mall');
+    expect(mallPark3.body.preview.stops).toHaveLength(1);
+
+    // 4. Pure boundary clarification -> fresh valid prompt inside clarification reply escapes cleanly
+    const boundary3 = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee and then to the park',
+      timezone: 'America/St_Johns',
+    });
+    expect(boundary3.status).toBe(200);
+    expect(boundary3.body.status).toBe('clarifying');
+
+    const freshInsideReply = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      draftId: boundary3.body.draft,
+      prompt: 'Avalon Mall with coffee',
+      timezone: 'America/St_Johns',
+    });
+    expect(freshInsideReply.status).toBe(200);
+    expect(freshInsideReply.body.status).toBe('ready');
+    expect(freshInsideReply.body.preview.destination.label).toBe('Avalon Mall');
+    expect(freshInsideReply.body.preview.stops).toHaveLength(1);
+
+    // 5. Fresh prompt without draftId after boundary clarification succeeds cleanly
+    const freshPrompt = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee',
+      timezone: 'America/St_Johns',
+    });
+    expect(freshPrompt.status).toBe(200);
+    expect(freshPrompt.body.status).toBe('ready');
+    expect(freshPrompt.body.preview.destination.label).toBe('Avalon Mall');
+  });
+
+  it('TC-24 (Audit 3 — OpenAI LIVE strict:true Tool Schema Compliance): all 5 tool schemas satisfy OpenAI strict-mode JSON Schema constraints and support empty candidateRefs + null deadlineUtc fallback', async () => {
+    const UNSUPPORTED_STRICT_KEYWORDS = new Set([
+      'minimum',
+      'maximum',
+      'exclusiveMinimum',
+      'exclusiveMaximum',
+      'multipleOf',
+      'minLength',
+      'maxLength',
+      'pattern',
+      'format',
+      'minItems',
+      'maxItems',
+      'uniqueItems',
+      'minProperties',
+      'maxProperties',
+      'default',
+      'oneOf',
+      'not',
+      'if',
+      'then',
+      'else',
+      'dependentRequired',
+      'dependentSchemas',
+    ]);
+
+    function assertStrictSchemaNode(node: Record<string, unknown>, path: string): void {
+      for (const key of Object.keys(node)) {
+        expect(
+          UNSUPPORTED_STRICT_KEYWORDS.has(key),
+          `Unsupported OpenAI strict JSON Schema keyword "${key}" at ${path}`
+        ).toBe(false);
+      }
+
+      const nodeType = node.type;
+      const isObjectType =
+        nodeType === 'object' || (Array.isArray(nodeType) && nodeType.includes('object'));
+      if (isObjectType) {
+        expect(node.additionalProperties, `${path} must set additionalProperties: false`).toBe(false);
+        const props = node.properties as Record<string, Record<string, unknown>> | undefined;
+        expect(props && typeof props === 'object', `${path} must define properties`).toBe(true);
+        const propKeys = Object.keys(props!).sort();
+        const required = node.required as string[] | undefined;
+        expect(Array.isArray(required), `${path} must define required array`).toBe(true);
+        expect([...required!].sort(), `${path} required must match properties exactly`).toEqual(propKeys);
+
+        for (const [propName, propSchema] of Object.entries(props!)) {
+          assertStrictSchemaNode(propSchema, `${path}.properties.${propName}`);
+        }
+      }
+
+      const isArrayType =
+        nodeType === 'array' || (Array.isArray(nodeType) && nodeType.includes('array'));
+      if (isArrayType) {
+        const items = node.items as Record<string, unknown> | undefined;
+        expect(items && typeof items === 'object', `${path} array must define items`).toBe(true);
+        assertStrictSchemaNode(items!, `${path}.items`);
+      }
+    }
+
+    expect(ORCHESTRATOR_TOOLS).toHaveLength(5);
+    expect(ORCHESTRATOR_TOOLS.map((t) => t.name)).toEqual([...REGISTERED_TOOL_NAMES]);
+
+    for (const tool of ORCHESTRATOR_TOOLS) {
+      expect(tool.type).toBe('function');
+      expect(tool.strict).toBe(true);
+      expect(tool.parameters.type).toBe('object');
+      assertStrictSchemaNode(tool.parameters, tool.name);
+    }
+
+    // Verify request_clarification accepts empty candidateRefs: [] and compute_verified_route
+    // retains ctx.defaultDeadlineUtc when LIVE strict mode passes deadlineUtc: null.
+    const meRes = await alice.get('/api/auth/me');
+    const aliceUserId = meRes.body.user.id as string;
+    const originRef = await createMunOrigin(alice);
+    const destResolve = await alice.post('/api/places/resolve').send({
+      query: 'Avalon Mall',
+      kind: 'geocode',
+    });
+    const destRef = destResolve.body.candidates[0].refId as string;
+    const defaultDeadline = new Date(Date.now() + 90 * 60_000).toISOString();
+
+    const ctx: ToolExecutionContext = {
+      userId: aliceUserId,
+      originRef,
+      defaultTimezone: 'America/St_Johns',
+      defaultDeadlineUtc: defaultDeadline,
+      deadlineMs: Date.now() + 10_000,
+      maps: fixtureMapsProvider,
+      activePreferences: [],
+      userPrompt: 'Avalon Mall',
+      explicitStopQueries: new Set(),
+      searchContextByRef: new Map(),
+      candidateMap: new Map(),
+      verifiedRoutes: new Map(),
+      terminalResult: null,
+      hadRetryRecovery: false,
+      hadBlockedToolAttempt: false,
+    };
+
+    const routeRes = await executeToolCall(
+      ctx,
+      1,
+      'compute_verified_route',
+      JSON.stringify({
+        originRef,
+        stopRefs: [],
+        destinationRef: destRef,
+        deadlineUtc: null,
+        timezone: null,
+      })
+    );
+    expect(routeRes.telemetry.outcome).toBe('ok');
+    const parsedRouteOut = JSON.parse(routeRes.outputJson) as {
+      ok: boolean;
+      deadlineFeasible: boolean | null;
+    };
+    expect(parsedRouteOut.ok).toBe(true);
+    expect(parsedRouteOut.deadlineFeasible).toBe(true);
+
+    const clarifyRes = await executeToolCall(
+      ctx,
+      2,
+      'request_clarification',
+      JSON.stringify({
+        question: 'Could not verify "the park" in fixture mode.',
+        candidateRefs: [],
+      })
+    );
+    expect(clarifyRes.telemetry.outcome).toBe('ok');
+    expect(ctx.terminalResult?.status).toBe('clarifying');
+  });
+
+  it('TC-25 (Audit 4 — Arrival Deadline Edge Cases & Manual Multi-Stop Parity): flags past/unreachable deadlines without 0-min contradiction, reconciles manual displayDistanceKm, and preserves destination accessibility', async () => {
+    // 1. Sub-minute deadline miss must report slackMinutes <= -1 (never -0 / 0 min buffer)
+    const now = new Date('2026-12-24T12:00:00.000Z');
+    const missedBy20s = computeEtaSummary({
+      driveDurationS: 620,
+      remainingVisitMinutes: [],
+      deadlineUtc: new Date(now.getTime() + 600_000).toISOString(),
+      timezone: 'America/St_Johns',
+      now,
+    });
+    expect(missedBy20s.deadlineFeasible).toBe(false);
+    expect(missedBy20s.slackMinutes).toBeLessThanOrEqual(-1);
+
+    const originRef = await createMunOrigin(alice);
+    const pastDeadline = new Date(Date.now() - 30 * 60_000).toISOString();
+    const unreachableFutureDeadline = new Date(Date.now() + 60_000).toISOString();
+
+    // 2. AI past deadline -> explicit deadlineFeasible=false, negative slack, summary warns
+    const aiPast = await alice.post('/api/trips/plan').send({
+      mode: 'ai',
+      originRef,
+      prompt: 'Avalon Mall with coffee',
+      deadlineUtc: pastDeadline,
+      timezone: 'America/St_Johns',
+    });
+    expect(aiPast.status).toBe(200);
+    expect(aiPast.body.status).toBe('ready');
+    expect(aiPast.body.preview.deadlineFeasible).toBe(false);
+    expect(aiPast.body.preview.slackMinutes).toBeLessThanOrEqual(-30);
+    expect(String(aiPast.body.summary)).toMatch(/Deadline may be missed/i);
+
+    // 3. Manual Multi-Stop with unreachable deadline -> reconciles displayDistanceKm, carries destination accessibility, flags deadlineFeasible=false
+    const stopResolve = await alice.post('/api/places/resolve').send({
+      query: 'Esso Gas Station',
+      kind: 'search',
+    });
+    const destResolve = await alice.post('/api/places/resolve').send({
+      query: 'Avalon Mall',
+      kind: 'geocode',
+    });
+    const manualPlan = await alice.post('/api/trips/plan').send({
+      mode: 'manual',
+      originRef,
+      stops: [{ refId: stopResolve.body.candidates[0].refId, visitMinutes: 10 }],
+      destinationRef: destResolve.body.candidates[0].refId,
+      deadlineUtc: unreachableFutureDeadline,
+      timezone: 'America/St_Johns',
+    });
+    expect(manualPlan.status).toBe(200);
+    expect(manualPlan.body.status).toBe('ready');
+    expect(manualPlan.body.preview.deadlineFeasible).toBe(false);
+    expect(manualPlan.body.preview.slackMinutes).toBeLessThanOrEqual(-1);
+    expect(manualPlan.body.preview.destination.accessibilityStatus).toBe('accessible');
+
+    const preview = manualPlan.body.preview as {
+      distanceM: number;
+      displayDistanceKm: string;
+      legs: Array<{ displayDistanceKm: string }>;
+    };
+    expect(preview.displayDistanceKm).toBe(formatDistanceKm(preview.distanceM));
+    const totalTenths = Math.round(parseFloat(preview.displayDistanceKm) * 10);
+    const legSumTenths = preview.legs.reduce(
+      (sum, leg) => sum + Math.round(parseFloat(leg.displayDistanceKm) * 10),
+      0
+    );
+    expect(legSumTenths).toBe(totalTenths);
+
+    const manualConfirm = await alice
+      .post('/api/trips/confirm')
+      .set('Idempotency-Key', 'tc25-manual-confirm-0001')
+      .send({
+        draft: manualPlan.body.draft,
+        version: manualPlan.body.version,
+        confirmed: true,
+        historyOptIn: false,
+      });
+    expect(manualConfirm.status).toBe(201);
+
+    const activeRes = await alice.get('/api/trips/active');
+    expect(activeRes.status).toBe(200);
+    expect(activeRes.body.trip.destination.accessibilityStatus).toBe('accessible');
+    expect(activeRes.body.trip.deadlineFeasible).toBe(false);
+    expect(activeRes.body.trip.slackMinutes).toBeLessThanOrEqual(-1);
   });
 });

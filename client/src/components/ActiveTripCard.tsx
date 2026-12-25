@@ -90,19 +90,23 @@ export function ActiveTripCard({
           </div>
 
           {activeTrip.deadlineUtc && (
-            <div className="deadline-row">
+            <div className="deadline-row" role="status">
               <span
                 className={`badge ${
                   activeTrip.deadlineFeasible ? 'badge-accessible' : 'badge-danger'
                 }`}
               >
-                {activeTrip.deadlineFeasible ? 'On Time (Feasible)' : 'Misses Deadline'}
+                {activeTrip.deadlineFeasible
+                  ? 'On Time (Feasible)'
+                  : new Date(activeTrip.deadlineUtc).getTime() < Date.now()
+                    ? 'Deadline in Past'
+                    : 'Misses Deadline'}
               </span>
               {activeTrip.slackMinutes !== null && (
                 <span className="muted small">
-                  {activeTrip.slackMinutes >= 0
-                    ? `${activeTrip.slackMinutes} min buffer`
-                    : `${Math.abs(activeTrip.slackMinutes)} min late`}
+                  {activeTrip.deadlineFeasible
+                    ? `${Math.max(0, activeTrip.slackMinutes)} min buffer`
+                    : `${Math.max(1, Math.abs(activeTrip.slackMinutes))} min after deadline`}
                 </span>
               )}
             </div>
@@ -145,12 +149,20 @@ export function ActiveTripCard({
                 </li>
               );
             })}
-            <li>
-              <span className="marker-pill marker-dest">D</span>
-              <span className="active-stop-text">
-                <strong>{activeTrip.destination.label}</strong>
-              </span>
-            </li>
+            {(() => {
+              const destAcc = accessibilityMeta(
+                activeTrip.destination.accessibilityStatus ?? 'unknown'
+              );
+              return (
+                <li>
+                  <span className="marker-pill marker-dest">D</span>
+                  <div className="active-stop-text">
+                    <strong>{activeTrip.destination.label}</strong>
+                    <span className={`badge ${destAcc.className}`}>Access: {destAcc.label}</span>
+                  </div>
+                </li>
+              );
+            })()}
           </ul>
 
           <div className="button-row">

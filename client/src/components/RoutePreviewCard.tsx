@@ -1,15 +1,16 @@
 import type { ReadyPlanDraft } from '../api';
 import {
   accessibilityMeta,
-  formatDistanceKm,
   formatDuration,
   formatPreferenceValue,
   preferenceDisplayLabel,
   providerBadgeClass,
+  reconcileLegDistancesKm,
 } from '../utils/format';
 
 interface RoutePreviewCardProps {
   planDraft: ReadyPlanDraft;
+  hasActiveTrip?: boolean;
   historyOptIn: boolean;
   onHistoryOptInChange: (checked: boolean) => void;
   confirmBusy: boolean;
@@ -20,6 +21,7 @@ interface RoutePreviewCardProps {
 
 export function RoutePreviewCard({
   planDraft,
+  hasActiveTrip = false,
   historyOptIn,
   onHistoryOptInChange,
   confirmBusy,
@@ -31,6 +33,11 @@ export function RoutePreviewCard({
   const isAi = planDraft.mode === 'ai';
   const effectiveProviderMode = isAi ? planDraft.providerMode : preview.providerMode;
   const destAcc = accessibilityMeta(preview.destination.accessibilityStatus);
+  const reconciledDistances = reconcileLegDistancesKm(
+    preview.distanceM,
+    preview.legs.map((leg) => leg.distanceM)
+  );
+  const totalDistanceLabel = preview.displayDistanceKm ?? reconciledDistances.totalKm;
 
   return (
     <section className="card card-highlight" aria-label="Route Preview">
@@ -45,6 +52,12 @@ export function RoutePreviewCard({
           </span>
         </div>
       </div>
+
+      {hasActiveTrip && (
+        <div className="alert alert-warn preview-replace-notice" role="status">
+          An active trip is currently in progress below — confirming this draft will replace it.
+        </div>
+      )}
 
       {isAi && planDraft.summary && (
         <div className="ai-summary-box" role="status">
@@ -66,7 +79,7 @@ export function RoutePreviewCard({
       <div className="metrics-grid">
         <div className="metric-box">
           <span className="metric-label">Distance</span>
-          <strong className="metric-value">{formatDistanceKm(preview.distanceM)}</strong>
+          <strong className="metric-value">{totalDistanceLabel}</strong>
         </div>
         <div className="metric-box">
           <span className="metric-label">Drive / Visit</span>
@@ -85,19 +98,23 @@ export function RoutePreviewCard({
       </div>
 
       {preview.deadlineUtc && (
-        <div className="deadline-row">
+        <div className="deadline-row" role="status">
           <span
             className={`badge ${
               preview.deadlineFeasible ? 'badge-accessible' : 'badge-danger'
             }`}
           >
-            {preview.deadlineFeasible ? 'On Time (Feasible)' : 'Misses Deadline'}
+            {preview.deadlineFeasible
+              ? 'On Time (Feasible)'
+              : new Date(preview.deadlineUtc).getTime() < Date.now()
+                ? 'Deadline in Past'
+                : 'Misses Deadline'}
           </span>
           {preview.slackMinutes !== null && (
             <span className="muted small">
-              {preview.slackMinutes >= 0
-                ? `${preview.slackMinutes} min buffer`
-                : `${Math.abs(preview.slackMinutes)} min late`}
+              {preview.deadlineFeasible
+                ? `${Math.max(0, preview.slackMinutes)} min buffer`
+                : `${Math.max(1, Math.abs(preview.slackMinutes))} min after deadline`}
             </span>
           )}
         </div>
@@ -122,6 +139,11 @@ export function RoutePreviewCard({
                     {stop.label} <span className="muted tiny">({stop.visitMinutes} min)</span>
                   </span>
                   <span className={`badge ${acc.className}`}>Access: {acc.label}</span>
+                  {stop.selectionRationale && (
+                    <span className="stop-rationale" title="Stop selection rationale">
+                      {stop.selectionRationale}
+                    </span>
+                  )}
                 </div>
               </li>
             );
@@ -154,7 +176,8 @@ export function RoutePreviewCard({
                     {fromLabel} → {toLabel}
                   </span>
                   <span className="leg-stats">
-                    {formatDistanceKm(leg.distanceM)} · {formatDuration(leg.durationS)}
+                    {leg.displayDistanceKm ?? reconciledDistances.legKms[index]} ·{' '}
+                    {formatDuration(leg.durationS)}
                   </span>
                 </li>
               );
