@@ -2,10 +2,13 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { runTripOrchestrator } from '../src/ai/orchestrator.js';
 import { ORCHESTRATOR_TOOLS, REGISTERED_TOOL_NAMES, executeToolCall, type ToolExecutionContext } from '../src/ai/tools.js';
+import type { LlmConversationItem, LlmFunctionCallOutput, LlmProvider } from '../src/ai/types.js';
 import { config } from '../src/config.js';
 import { pool, query } from '../src/db.js';
 import { fixtureMapsProvider } from '../src/maps/index.js';
+import { MapsError, type MapsProvider } from '../src/maps/types.js';
 import { computeEtaSummary, formatDistanceKm, reconcileLegDistancesKm } from '../src/services/eta.js';
 
 type Agent = ReturnType<typeof request.agent>;
@@ -1635,5 +1638,231 @@ describe('Hariat Navigation AI — Server Regression Suite (Fixture + PostgreSQL
     expect(activeRes.body.trip.destination.accessibilityStatus).toBe('accessible');
     expect(activeRes.body.trip.deadlineFeasible).toBe(false);
     expect(activeRes.body.trip.slackMinutes).toBeLessThanOrEqual(-1);
+  });
+
+  it('TC-26 (Parallel Read-Only Tool Execution): runs concurrent search_places/geocode_place calls via Promise.allSettled, handles partial failure as structured error payload, preserves exact call_id ordering, and keeps stateful tools sequential', async () => {
+    const meRes = await alice.get('/api/auth/me');
+    const aliceUserId = meRes.body.user.id as string;
+    const originRef = await createMunOrigin(alice);
+
+    // Deterministic concurrency barrier: releases only once all 3 read-only lookups
+    // are simultaneously in-flight (no flaky sleeps).
+    let inFlightLookups = 0;
+    let maxInFlightLookups = 0;
+    let startedLookups = 0;
+    let releaseBarrier!: () => void;
+    const allLookupsStarted = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const enterLookupBarrier = async (extraMicrotasks: number) => {
+      inFlightLookups += 1;
+      maxInFlightLookups = Math.max(maxInFlightLookups, inFlightLookups);
+      startedLookups += 1;
+      if (startedLookups === 3) {
+        releaseBarrier();
+      }
+      await allLookupsStarted;
+      for (let i = 0; i < extraMicrotasks; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    let inFlightRoute = 0;
+    let maxInFlightRoute = 0;
+
+    const trackedMapsProvider: MapsProvider = {
+      mode: 'fixture',
+      async searchPlaces(rawQuery, opts) {
+        // Resolve out of order: p2 (failing) settles before p1 (coffee)
+        const extraTicks = rawQuery === 'coffee' ? 3 : 1;
+        await enterLookupBarrier(extraTicks);
+        try {
+          if (rawQuery === 'failing-stop') {
+            throw new MapsError('PROVIDER_ERROR', 'Simulated upstream lookup failure', false);
+          }
+          return await fixtureMapsProvider.searchPlaces(rawQuery, opts);
+        } finally {
+          inFlightLookups -= 1;
+        }
+      },
+      async geocode(rawQuery) {
+        // Settles first after barrier (0 extra microtasks) while being call #3
+        await enterLookupBarrier(0);
+        try {
+          return await fixtureMapsProvider.geocode(rawQuery);
+        } finally {
+          inFlightLookups -= 1;
+        }
+      },
+      reverseGeocode(lat, lng) {
+        return fixtureMapsProvider.reverseGeocode(lat, lng);
+      },
+      async computeRoute(origin, stops, destination) {
+        inFlightRoute += 1;
+        maxInFlightRoute = Math.max(maxInFlightRoute, inFlightRoute);
+        try {
+          return await fixtureMapsProvider.computeRoute(origin, stops, destination);
+        } finally {
+          inFlightRoute -= 1;
+        }
+      },
+    };
+
+    let turnNumber = 0;
+    let turn2ObservedInput: LlmConversationItem[] = [];
+
+    const stubLlmProvider: LlmProvider = {
+      mode: 'fixture',
+      async nextTurn(params) {
+        turnNumber += 1;
+        const zeroUsage = { inputTokens: 10, outputTokens: 5, estimatedCostUsd: 0 };
+
+        if (turnNumber === 1) {
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_ro_1',
+                name: 'search_places',
+                arguments: JSON.stringify({ query: 'coffee', maxResults: 3 }),
+              },
+              {
+                type: 'function_call',
+                call_id: 'call_ro_2',
+                name: 'search_places',
+                arguments: JSON.stringify({ query: 'failing-stop', maxResults: 3 }),
+              },
+              {
+                type: 'function_call',
+                call_id: 'call_ro_3',
+                name: 'geocode_place',
+                arguments: JSON.stringify({ query: 'Avalon Mall' }),
+              },
+            ],
+            textOutput: '',
+            usage: zeroUsage,
+          };
+        }
+
+        if (turnNumber === 2) {
+          turn2ObservedInput = [...params.input];
+          const outputs = params.input.filter(
+            (item): item is LlmFunctionCallOutput => item.type === 'function_call_output'
+          );
+          const coffeeOut = JSON.parse(outputs[0].output) as {
+            ok: boolean;
+            candidates: Array<{ refId: string }>;
+          };
+          const destOut = JSON.parse(outputs[2].output) as {
+            ok: boolean;
+            candidates: Array<{ refId: string }>;
+          };
+          const stopRef = coffeeOut.candidates[0].refId;
+          const destRef = destOut.candidates[0].refId;
+
+          // Emit stateful/dependent tools in the same turn to prove they execute strictly sequentially:
+          // finalize_trip_draft can only succeed if compute_verified_route finishes first.
+          return {
+            functionCalls: [
+              {
+                type: 'function_call',
+                call_id: 'call_seq_1',
+                name: 'compute_verified_route',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [stopRef],
+                  destinationRef: destRef,
+                  deadlineUtc: null,
+                  timezone: 'America/St_Johns',
+                }),
+              },
+              {
+                type: 'function_call',
+                call_id: 'call_seq_2',
+                name: 'finalize_trip_draft',
+                arguments: JSON.stringify({
+                  originRef,
+                  stopRefs: [stopRef],
+                  destinationRef: destRef,
+                  summary: 'Verified route to Avalon Mall with coffee stop.',
+                }),
+              },
+            ],
+            textOutput: '',
+            usage: zeroUsage,
+          };
+        }
+
+        throw new Error(`Unexpected extra LLM turn ${turnNumber}`);
+      },
+    };
+
+    const result = await runTripOrchestrator({
+      userId: aliceUserId,
+      originRef,
+      originLabel: 'Memorial University',
+      prompt: 'Avalon Mall with coffee',
+      timezone: 'America/St_Johns',
+      caseId: 'tc26_parallel_read_only',
+      llmProviderOverride: stubLlmProvider,
+      mapsProviderOverride: trackedMapsProvider,
+    });
+
+    // 1. All 3 read-only lookups ran concurrently
+    expect(maxInFlightLookups).toBe(3);
+    expect(inFlightLookups).toBe(0);
+    expect(maxInFlightRoute).toBe(1);
+
+    // 2. Exact call_id pairing and original ordering preserved in Turn 2 conversation
+    const toolItems = turn2ObservedInput.filter(
+      (item) => item.type === 'function_call' || item.type === 'function_call_output'
+    );
+    expect(toolItems.map((i) => `${i.type}:${i.call_id}`)).toEqual([
+      'function_call:call_ro_1',
+      'function_call_output:call_ro_1',
+      'function_call:call_ro_2',
+      'function_call_output:call_ro_2',
+      'function_call:call_ro_3',
+      'function_call_output:call_ro_3',
+    ]);
+
+    const out1 = JSON.parse((toolItems[1] as LlmFunctionCallOutput).output) as {
+      ok: boolean;
+      candidates?: unknown[];
+    };
+    const out2 = JSON.parse((toolItems[3] as LlmFunctionCallOutput).output) as {
+      ok: boolean;
+      errorCode?: string;
+      error?: string;
+    };
+    const out3 = JSON.parse((toolItems[5] as LlmFunctionCallOutput).output) as {
+      ok: boolean;
+      candidates?: unknown[];
+    };
+
+    expect(out1.ok).toBe(true);
+    expect((out1.candidates ?? []).length).toBeGreaterThan(0);
+    expect(out2.ok).toBe(false);
+    expect(out2.errorCode).toBe('PROVIDER_ERROR');
+    expect(out2.error).toMatch(/Simulated upstream lookup failure/i);
+    expect(out3.ok).toBe(true);
+    expect((out3.candidates ?? []).length).toBeGreaterThan(0);
+
+    // 3. Stateful tools ran sequentially and finalized the verified route cleanly
+    expect(result.status).toBe('ready');
+    if (result.status === 'ready') {
+      expect(result.preview.destination.label).toBe('Avalon Mall');
+      expect(result.preview.stops).toHaveLength(1);
+    }
+
+    // 4. Telemetry preserves exact order and records individual failure without throwing
+    expect(result.toolTelemetry.map((t) => `${t.toolName}:${t.outcome}`)).toEqual([
+      'search_places:ok',
+      'search_places:error',
+      'geocode_place:ok',
+      'compute_verified_route:ok',
+      'finalize_trip_draft:ok',
+    ]);
   });
 });

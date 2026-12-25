@@ -1,4 +1,4 @@
-import type { AccessibilityStatus } from '../maps/types.js';
+import type { AccessibilityStatus, MapsProvider } from '../maps/types.js';
 
 export const PROMPT_VERSION = 'nav-orchestrator-v2' as const;
 
@@ -98,6 +98,8 @@ export interface OrchestratorInput {
   caseId?: string;
   llmModeOverride?: 'fixture' | 'live';
   mapsModeOverride?: 'fixture' | 'live';
+  llmProviderOverride?: LlmProvider;
+  mapsProviderOverride?: MapsProvider;
 }
 
 interface OrchestratorOutputBase {

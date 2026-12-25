@@ -758,7 +758,9 @@ export function App() {
   const handleSelectDestination = (candidate: SelectedDestination) => {
     invalidatePreview();
     setDestination(candidate);
+    setDestQuery('');
     setDestCandidates([]);
+    setDestSearchError(null);
     setConfirmNotice(null);
   };
 
@@ -1559,8 +1561,8 @@ export function App() {
                               </button>
                             </div>
                             <p className="small" style={{ margin: '0.2rem 0 0' }}>
-                              {aiFallback.message} Your selected origin is preserved below — you can
-                              finish planning manually.
+                              {aiFallback.message ||
+                                'AI trip planning is unavailable. Your selected origin is preserved for manual planning.'}
                             </p>
                             {aiFallback.candidateRefs.length > 0 && (
                               <div className="fallback-candidates">

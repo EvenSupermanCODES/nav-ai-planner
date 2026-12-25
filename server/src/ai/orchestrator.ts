@@ -20,6 +20,7 @@ import {
   type ActivePreference,
   type CandidatePlaceSummary,
   type LlmConversationItem,
+  type LlmFunctionCall,
   type LlmUsageStats,
   type OrchestratorInput,
   type OrchestratorOutput,
@@ -27,6 +28,63 @@ import {
   type ProviderModeSummary,
   type ToolCallTelemetry,
 } from './types.js';
+
+const PARALLEL_READ_ONLY_TOOLS = new Set<string>(['search_places', 'geocode_place']);
+const MAX_PARALLEL_READ_ONLY_TOOLS = 5;
+
+type ToolExecutionSegment =
+  | { kind: 'parallel_read_only'; calls: LlmFunctionCall[] }
+  | { kind: 'sequential'; call: LlmFunctionCall };
+
+function partitionToolCalls(calls: LlmFunctionCall[]): ToolExecutionSegment[] {
+  const segments: ToolExecutionSegment[] = [];
+  let i = 0;
+
+  while (i < calls.length) {
+    if (PARALLEL_READ_ONLY_TOOLS.has(calls[i].name)) {
+      let end = i + 1;
+      while (end < calls.length && PARALLEL_READ_ONLY_TOOLS.has(calls[end].name)) {
+        end++;
+      }
+      const run = calls.slice(i, end);
+      if (run.length >= 2) {
+        segments.push({ kind: 'parallel_read_only', calls: run });
+      } else {
+        segments.push({ kind: 'sequential', call: run[0] });
+      }
+      i = end;
+    } else {
+      segments.push({ kind: 'sequential', call: calls[i] });
+      i++;
+    }
+  }
+
+  return segments;
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      new LlmError('AI_TIMEOUT', 'AI planning deadline exceeded during tool execution.')
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new LlmError('AI_TIMEOUT', 'AI planning deadline exceeded during tool execution.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 const SYSTEM_INSTRUCTIONS = `You are the Hariat Navigation AI Trip-Planning Orchestrator (${PROMPT_VERSION}).
 
@@ -151,8 +209,8 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
   const timezone = normalizeTimezone(input.timezone);
   const deadlineUtc = input.deadlineUtc ?? null;
 
-  const llmProvider = getLlmProvider(input.llmModeOverride);
-  const mapsProvider = getMapsProvider(input.mapsModeOverride);
+  const llmProvider = input.llmProviderOverride ?? getLlmProvider(input.llmModeOverride);
+  const mapsProvider = input.mapsProviderOverride ?? getMapsProvider(input.mapsModeOverride);
   const providerMode = combineProviderMode(llmProvider.mode, mapsProvider.mode);
 
   const activePreferences = await loadUserPreferences(input.userId);
@@ -243,10 +301,13 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
     };
   };
 
+  const runAbortController = new AbortController();
+  const runTimer = setTimeout(() => runAbortController.abort(), config.AI_TIMEOUT_MS);
+
   try {
     for (let round = 1; round <= config.MAX_TOOL_ROUNDS; round++) {
       const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 150) {
+      if (runAbortController.signal.aborted || remainingMs <= 150) {
         return await finishFallback(
           'AI_TIMEOUT',
           'AI trip planning timed out. Your origin and discovered places were preserved for manual planning.',
@@ -255,28 +316,21 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         );
       }
 
-      const abortController = new AbortController();
-      const timer = setTimeout(() => abortController.abort(), remainingMs);
-      let turnResult;
-      try {
-        turnResult = await llmProvider.nextTurn({
-          instructions: SYSTEM_INSTRUCTIONS,
-          input: conversation,
-          tools: ORCHESTRATOR_TOOLS,
-          signal: abortController.signal,
-          contextMeta: {
-            originRef: input.originRef,
-            originLabel: input.originLabel,
-            prompt: input.prompt,
-            activePreferences,
-            deadlineUtc,
-            timezone,
-            priorContext: input.priorContext,
-          },
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+      const turnResult = await llmProvider.nextTurn({
+        instructions: SYSTEM_INSTRUCTIONS,
+        input: conversation,
+        tools: ORCHESTRATOR_TOOLS,
+        signal: runAbortController.signal,
+        contextMeta: {
+          originRef: input.originRef,
+          originLabel: input.originLabel,
+          prompt: input.prompt,
+          activePreferences,
+          deadlineUtc,
+          timezone,
+          priorContext: input.priorContext,
+        },
+      });
 
       totalUsage.inputTokens += turnResult.usage.inputTokens;
       totalUsage.outputTokens += turnResult.usage.outputTokens;
@@ -303,8 +357,90 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         );
       }
 
-      for (const call of turnResult.functionCalls) {
-        if (Date.now() >= deadlineMs) {
+      const segments = partitionToolCalls(turnResult.functionCalls);
+
+      for (const segment of segments) {
+        if (segment.kind === 'parallel_read_only') {
+          for (
+            let offset = 0;
+            offset < segment.calls.length;
+            offset += MAX_PARALLEL_READ_ONLY_TOOLS
+          ) {
+            if (runAbortController.signal.aborted || Date.now() >= deadlineMs) {
+              return await finishFallback(
+                'AI_TIMEOUT',
+                'AI trip planning timed out. Your origin and discovered places were preserved for manual planning.',
+                'timeout',
+                'AI_TIMEOUT'
+              );
+            }
+
+            const chunk = segment.calls.slice(offset, offset + MAX_PARALLEL_READ_ONLY_TOOLS);
+            const startTimes = chunk.map(() => Date.now());
+            const settled = await Promise.allSettled(
+              chunk.map((call) =>
+                raceWithAbortSignal(
+                  executeToolCall(ctx, round, call.name, call.arguments),
+                  runAbortController.signal
+                )
+              )
+            );
+
+            if (runAbortController.signal.aborted || Date.now() >= deadlineMs) {
+              return await finishFallback(
+                'AI_TIMEOUT',
+                'AI trip planning timed out. Your origin and discovered places were preserved for manual planning.',
+                'timeout',
+                'AI_TIMEOUT'
+              );
+            }
+
+            for (let i = 0; i < chunk.length; i++) {
+              const call = chunk[i];
+              const outcome = settled[i];
+              lastToolName = call.name;
+              conversation.push(call);
+
+              if (outcome.status === 'fulfilled') {
+                toolTelemetry.push(outcome.value.telemetry);
+                conversation.push({
+                  type: 'function_call_output',
+                  call_id: call.call_id,
+                  output: outcome.value.outputJson,
+                });
+              } else {
+                logSanitizedError('ParallelToolExecution', outcome.reason);
+                const isMapsErr = outcome.reason instanceof MapsError;
+                const errorCode = isMapsErr ? outcome.reason.code : 'TOOL_EXECUTION_ERROR';
+                const errorMessage = isMapsErr
+                  ? outcome.reason.message
+                  : 'Tool execution failed unexpectedly.';
+
+                toolTelemetry.push({
+                  round,
+                  toolName: call.name,
+                  outcome: 'error',
+                  elapsedMs: Math.max(0, Date.now() - startTimes[i]),
+                  retries: 0,
+                  errorCode,
+                });
+                conversation.push({
+                  type: 'function_call_output',
+                  call_id: call.call_id,
+                  output: JSON.stringify({
+                    ok: false,
+                    errorCode,
+                    error: errorMessage,
+                  }),
+                });
+              }
+            }
+          }
+          continue;
+        }
+
+        const { call } = segment;
+        if (runAbortController.signal.aborted || Date.now() >= deadlineMs) {
           return await finishFallback(
             'AI_TIMEOUT',
             'AI trip planning timed out. Your origin and discovered places were preserved for manual planning.',
@@ -316,7 +452,10 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
         lastToolName = call.name;
         conversation.push(call);
 
-        const executed = await executeToolCall(ctx, round, call.name, call.arguments);
+        const executed = await raceWithAbortSignal(
+          executeToolCall(ctx, round, call.name, call.arguments),
+          runAbortController.signal
+        );
         toolTelemetry.push(executed.telemetry);
 
         conversation.push({
@@ -475,5 +614,7 @@ export async function runTripOrchestrator(input: OrchestratorInput): Promise<Orc
       'error',
       'AI_UNEXPECTED_ERROR'
     );
+  } finally {
+    clearTimeout(runTimer);
   }
 }
