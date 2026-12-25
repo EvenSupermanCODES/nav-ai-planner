@@ -2,31 +2,31 @@
 
 Multi-stop trip planner that turns natural-language requests into verified Google Maps routes, with strict server-side tool execution and user-controlled memory.
 
-**Quick Links:** [Deliverable 2 Summary](#deliverable-2-summary) · [Architecture & AI Design](ARCHITECTURE.md) · [Security & Privacy](SECURITY_PRIVACY.md) · [Test Log (16/16 Pass)](Test_Log.md)
+**Quick Links:** [Deliverable 2 Summary](#deliverable-2-summary) · [Architecture & AI Design](ARCHITECTURE.md) · [Security & Privacy](SECURITY_PRIVACY.md) · [Test Log (31/31 Pass)](Test_Log.md)
 
 ## Overview
 
 Letting an LLM plan navigation directly leads to hallucinated addresses, fabricated travel times, silent guessing on ambiguous stops (*"stop at Tim Hortons"* when five branches exist), and prompt-injection risks from untrusted place text. Nav AI Planner reframes conversational trip planning as a **verify-before-commit workflow**: the model proposes structured tool calls, the Express backend validates every argument against Google Maps (or a zero-key local fixture adapter) and mints opaque place references, ambiguous requests pause for targeted clarification, and no trip is committed until the user explicitly confirms.
 
-* **Verified Multi-Stop Orchestration:** Combines **OpenAI Responses API (`gpt-6-luna`)** strict 5-tool calling with **Google Maps APIs** (Geocoding v4, Places New, Routes v2) so the model never invents coordinates, places, or ETAs—at roughly **$0.00036 per plan** measured live.
-* **Zero-Key Local Mode + Manual Fallback:** Defaults to deterministic `fixture` mode so reviewers can run the full React + Express + PostgreSQL 16 stack and all 16 automated tests without API keys, and falls back cleanly to a manual multi-stop route form on AI timeout or outage (`503 fallback_manual`).
-* **Privacy-First Memory & Active Tracking:** Stores only consent-gated, allowlisted preferences (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), keeps trip history opt-in, rejects coarse GPS (`>150m` -> `422`), recalculates off-route active trips (`>75m`), and supports atomic one-click data deletion (`DELETE /api/privacy/data`).
-* **Measured Reliability:** `16 / 16 PASS` automated Vitest/Supertest regression suite in `786 ms` (`1.37s` runner total) plus verified live OpenAI + Google Maps end-to-end runs.
+* **Verified Multi-Stop Orchestration (`nav-orchestrator-v3`):** Combines **OpenAI Responses API (`gpt-6-luna`, `reasoning: { effort: 'low' }`)** strict 5-tool calling with parallel read-only tool execution (`Promise.allSettled`, bounded to 5), server-owned multi-turn `confirmedSelections` tracking (`MISSING_CONFIRMED_SELECTION` / `DUPLICATE_ROUTE_REF` guardrails), backend-derived stop rationales, and **Google Maps APIs** (Geocoding v4, Places New with active-origin ±35 km `locationRestriction.rectangle`, Routes v2) so the model never invents coordinates, places, or ETAs.
+* **Explicit `FIXTURE` vs. `LIVE` Boundary + Manual Fallback:** Defaults to deterministic `FIXTURE` mode (`npm run dev`, zero API keys) with a St. John's clause parser that explicitly flags unrecognized places rather than silently dropping them, switches to open-ended live planning with zero `.env` edits via `npm run dev:live`, and falls back cleanly to a manual multi-stop route form on AI timeout or outage (`503 fallback_manual`).
+* **Privacy-First Memory & Active Tracking:** Sends city-aware `"Near ..."` reverse-geocoded origin labels (never raw GPS) to the model, stores only consent-gated allowlisted preferences (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), keeps trip history opt-in, isolates multi-user React state across account switches, rejects coarse GPS (`>150m` -> `422`), recalculates off-route active trips (`>75m`), and supports atomic one-click data deletion (`DELETE /api/privacy/data`).
+* **Measured Reliability:** `31 / 31 PASS` automated Vitest/Supertest regression suite in `~2.03s` plus live-verified `nav-orchestrator-v3` multi-stop runs (`3.76s–5.10s`, avg `4.20s`, `0` timeouts, `0` out-of-province leaks under an active out-of-province VPN).
 
 ### Measured Benchmark (Local PostgreSQL 16 + Live OpenAI & Google Maps)
 
 | Metric | Measured Result |
 |---|---|
-| Automated Tests (Fixture Mode, Dec 23, 2026) | **16 / 16 PASS** in **786 ms** (`1.37s` runner total; `Vitest` + `Supertest`) |
-| Live E2E Multi-Stop Clarification (`gpt-6-luna`, Dec 21, 2026) | **6,460 ms** elapsed (6,481 ms wall), HTTP `200`, `clarifying` |
-| Live Token Usage & Estimated Cost (Dec 21, 2026) | 1,975 input / 329 output tokens (**$0.000362** per run) |
+| Automated Tests (Fixture Mode, Dec 24, 2026) | **31 / 31 PASS** in **~2.03s** (`TC-01`–`TC-31`; `Vitest` + `Supertest`) |
+| Live Multi-Stop Flow (`nav-orchestrator-v3`, `gpt-6-luna`, Dec 24, 2026) | **5 sequential live calls** under an active out-of-province VPN: `turns=2`, **3.76s–5.10s** (avg **4.20s**), `0` timeouts, `0` out-of-province leaks; full 3-stop route (`Village Shopping Centre -> Estee Cafe Restaurant -> Kenny's Pond Park`, **14.4 km**) + opt-in history verified |
+| Live Token Usage & Estimated Cost (`gpt-6-luna`, Dec 21, 2026) | 1,975 input / 329 output tokens (**$0.000362** per run) |
 | Live Timeout Fallback Verification (Dec 21, 2026) | `10,003 ms` -> HTTP `503` `fallback_manual` (destination preserved) |
 
 ---
 
 ## Quick Start (Zero-Key Fixture Mode)
 
-Runs end-to-end (full UI + all 16 tests) with **no OpenAI or Google Maps API keys required**.
+Runs end-to-end (full UI + all 31 tests) with **no OpenAI or Google Maps API keys required**.
 
 ### Prerequisites
 * Node.js 20+
@@ -53,7 +53,7 @@ In `server/.env`, set `DATABASE_URL` (`hariat_app`), `MIGRATION_DATABASE_URL` (`
 Open two terminals:
 
 ```bash
-# Terminal 1 — Backend (http://localhost:4000)
+# Terminal 1 — Backend in default zero-key FIXTURE mode (http://localhost:4000)
 cd server
 npm install
 npm run seed
@@ -76,46 +76,54 @@ npm test
 
 ### Optional: Switching to Live Mode (OpenAI + Google Maps)
 
+#### Explicit `FIXTURE` vs. `LIVE` Boundary
+* **`FIXTURE` mode (`npm run dev`, default):** `MAPS_MODE=fixture` + `LLM_MODE=fixture`. Uses a local St. John's catalog and a deterministic clause parser that **explicitly flags unrecognized places** (asking you to clarify, skip the unrecognized stop, or switch to `LIVE` mode) rather than silently dropping them.
+* **`LIVE` mode (`npm run dev:live`):** `MAPS_MODE=live` + `LLM_MODE=live`. Handles open-ended natural language via OpenAI Responses API (`gpt-6-luna`, `/v1/responses`, `reasoning: { effort: 'low' }`, `store: false`) backed by real Google Maps Geocoding v4, Places API (New), and Routes API v2.
+
+#### Setup & Zero-`.env`-Edit Live Launcher (`npm run dev:live`)
+
 1. **Google Cloud setup:** Create or select a Google Cloud project with billing enabled (or use a Maps Demo Key) and enable these exact APIs:
    * **Geocoding API**
    * **Places API (New)**
    * **Routes API**
    * **Maps JavaScript API** *(if rendering live browser map tiles)*
 2. **OpenAI setup:** Provide an `OPENAI_API_KEY` with access to the configured model in `.env.example` (`OPENAI_MODEL=gpt-6-luna`, or update `OPENAI_MODEL` to a Responses API-compatible model on your account).
-3. **Update `server/.env` (and `client/.env` if using a restricted browser map key):**
-   * In `server/.env`, switch modes to `live` and set the exact variable names from `.env.example`:
-     ```env
-     MAPS_MODE=live
-     LLM_MODE=live
-     GOOGLE_MAPS_SERVER_KEY=your_google_maps_server_key
-     OPENAI_API_KEY=your_openai_api_key
-     OPENAI_MODEL=gpt-6-luna
-     ```
-     *(Keep `GOOGLE_MAPS_SERVER_KEY` out of `client/`; `MAPS_DAILY_CALL_CAP=75` caps daily server map calls.)*
+3. **Add keys to `server/.env` (or export them in your shell)** — keep `MAPS_MODE=fixture` and `LLM_MODE=fixture` untouched in `server/.env` if you want `npm run dev` to remain zero-key:
+   ```env
+   GOOGLE_MAPS_SERVER_KEY=your_google_maps_server_key
+   OPENAI_API_KEY=your_openai_api_key
+   OPENAI_MODEL=gpt-6-luna
+   ```
+   *(Keep `GOOGLE_MAPS_SERVER_KEY` out of `client/`; `MAPS_DAILY_CALL_CAP=75` caps daily server map calls.)*
    * *(Optional, for live browser map tiles)* In `client/.env`, set a separate HTTP-referrer-restricted browser key:
      ```env
      VITE_GOOGLE_MAPS_JS_KEY=your_google_maps_js_key
      ```
-4. **Verify live credentials before booting the UI:** From the repository root (the script reads `server/.env`), run:
+4. **Launch directly in `LIVE` mode without editing mode flags in `.env`:**
+   ```bash
+   cd server
+   npm run dev:live
+   ```
+   [`server/scripts/dev-live.mjs`](server/scripts/dev-live.mjs) is a cross-platform launcher that fails fast if `OPENAI_API_KEY` or `GOOGLE_MAPS_SERVER_KEY` is missing, sets `MAPS_MODE=live` and `LLM_MODE=live` for the child process only, and automatically appends `--tls-max-v1.2` to `NODE_OPTIONS` on Windows to avoid TLS 1.3 handshake stalls behind local VPNs or virtual network adapters.
+5. **Optional standalone credential check:** From the repository root (reads `server/.env`), run:
    ```bash
    node scripts/smoke-providers.mjs
    ```
-   Confirm all four checks report `ok: true` (Geocoding v4, Places (New), Compute Routes v2, and OpenAI Responses API), then start or restart the backend (`cd server && npm run dev`).
-
-*Note: If a local VPN or virtual network adapter stalls Node's TLS 1.3 handshake to `api.openai.com`, run the smoke check and backend with `NODE_OPTIONS=--tls-max-v1.2`.*
+   Confirm all four checks report `ok: true` (Geocoding v4, Places (New), Compute Routes v2, and OpenAI Responses API). On Windows behind a VPN, prefix with `NODE_OPTIONS=--tls-max-v1.2` when running `smoke-providers.mjs` directly.
 
 ---
 
 ## Deliverable 2 Summary
 
-* **Baseline Navigation & Active Tracking:** Manual multi-stop route form (bypasses LLM), timezone-aware ETA with editable stop visit durations, stop completion, GPS accuracy rejection (`>150m` -> `422`), and active-trip off-route (`>75m`) recalculation (`POST /api/trips/:id/location`).
-* **Capability A — Trip-Planning Orchestrator (`Implemented`):** Strict 5-tool OpenAI Responses API loop (`gpt-6-luna`, `nav-orchestrator-v1`), server-minted opaque `originRef`/`placeRef` tokens, ambiguity clarification, versioned drafts, idempotent commits, single transient Maps retry, and `503` manual fallback.
-* **Capability D — Persistent, Privacy-Aware Trip Memory (`Implemented`):** Consent-gated 3-key preference allowlist (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), opt-in trip history (`historyOptIn`), verified saved addresses, privacy summary, and atomic `Delete All My Data` (`DELETE /api/privacy/data`).
-* **Evaluation (I — `Partial`) & Security (J — `Core Implemented`):** `16 / 16 PASS` automated Vitest/Supertest suite (`TC-01`–`TC-16`, `786 ms` / `1.37s` runner total, Dec 23, 2026), anonymized `evaluation_events` telemetry, `<untrusted_place_data>` fencing, strict tool allowlist, CSRF/HttpOnly session auth, rate limiting (`60/min`), and least-privilege `hariat_app` PostgreSQL role.
-* **Acceptance Scenarios (4 `Implemented`, 1 `Partial`, 2 `Design Only (v2)`):** Satisfies **Ambiguous request** (`TC-07`; live `gpt-6-luna` `6.46s`, `~$0.00036/plan`), **Provider/model outage** (`TC-08`, `TC-10`; live `10.0s` -> `503 fallback_manual`), **Untrusted place content** (`TC-09` fixture-verified; server controls active in live mode), and **Personalization control** (`TC-11`, `TC-12`, `TC-13`, `TC-15`). **Constraint conflict** is `Partial` (deadline overrun badge, no solver); **Mid-trip change** and **Disruption and uncertainty** are `Design Only (v2)`.
-* **Personal Ownership (Md Jawad Khan):** I (**Md Jawad Khan**) personally designed the system architecture, server trust boundaries, PostgreSQL schema and least-privilege role model, privacy/security controls, and 16-case verification plan; drove implementation and API/UI integration; and personally verified the `16 / 16 PASS` regression suite, live OpenAI/Google Maps smoke & E2E runs, OpenAI `strict: true` schema fix, and Windows TLS 1.3 troubleshooting.
+* **Baseline Navigation & Active Tracking:** Manual multi-stop route form (bypasses LLM, uses Places Text Search for Manual Origin POI and stop lookup), timezone-aware ETA with editable stop visit durations and reconciled per-leg distances, stop completion, GPS accuracy rejection (`>150m` -> `422`), and active-trip off-route (`>75m`) recalculation (`POST /api/trips/:id/location`).
+* **Capability A — Trip-Planning Orchestrator (`Implemented`):** Strict 5-tool OpenAI Responses API loop (`gpt-6-luna`, `reasoning: { effort: 'low' }`, `nav-orchestrator-v3`), parallel read-only tool execution (`Promise.allSettled`, bounded to 5), server-minted opaque `originRef`/`placeRef` tokens, ±35 km active-origin `locationRestriction.rectangle` with 0-result `locationBias` fallback, server-owned multi-turn `confirmedSelections` accumulation with `MISSING_CONFIRMED_SELECTION` / `DUPLICATE_ROUTE_REF` route guardrails, backend-derived stop rationales, versioned drafts, idempotent commits, single transient Maps retry, and `503` manual fallback.
+* **Capability D — Persistent, Privacy-Aware Trip Memory (`Implemented`):** Consent-gated 3-key preference allowlist (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), opt-in trip history (`historyOptIn`), verified saved addresses, privacy summary, keyed/abort-guarded multi-user React state isolation, and atomic `Delete All My Data` (`DELETE /api/privacy/data`).
+* **Evaluation (I — `Partial`) & Security (J — `Core Implemented`):** `31 / 31 PASS` automated Vitest/Supertest suite (`TC-01`–`TC-31`, `~2.03s`, Dec 24, 2026) including a 12-prompt adversarial stress suite and recursive OpenAI `strict: true` schema compliance check, anonymized `evaluation_events` telemetry, `<untrusted_place_data>` fencing, strict tool allowlist, CSRF/HttpOnly session auth, rate limiting (`60/min`), and least-privilege `hariat_app` PostgreSQL role.
+* **Acceptance Scenarios (4 `Implemented`, 1 `Partial`, 2 `Design Only (v2)`):** Satisfies **Ambiguous request** (`TC-07`, `TC-17`, `TC-23`, `TC-29`, `TC-31`; live `nav-orchestrator-v3` `3.76s–5.10s`, avg `4.20s`), **Provider/model outage** (`TC-08`, `TC-10`, `TC-26`; live `10.0s` -> `503 fallback_manual`), **Untrusted place content** (`TC-09`, `TC-22` fixture-verified; server controls active in live mode), and **Personalization control** (`TC-11`–`TC-15`, `TC-19`). **Constraint conflict** is `Partial` (deadline overrun & past-deadline detection in `TC-25`, no solver); **Mid-trip change** and **Disruption and uncertainty** are `Design Only (v2)`.
+* **Accessibility Metadata Note:** UI badges (`Access: Accessible` / `Access: Unknown` / `Access: Not accessible`) map directly to Google Places API (New) `accessibilityOptions` (`wheelchairAccessibleParking` / `wheelchairAccessibleEntrance` wheelchair accessibility metadata); Geocoding v4 defaults to `unknown` and never downgrades an already-verified `accessible` place.
+* **Personal Ownership (Md Jawad Khan):** I (**Md Jawad Khan**) personally designed the system architecture, server trust boundaries, PostgreSQL schema and least-privilege role model, privacy/security controls, and 31-case verification plan; drove implementation and API/UI integration; and personally verified the `31 / 31 PASS` regression suite, live `nav-orchestrator-v3` multi-stop E2E runs under an active out-of-province VPN, OpenAI `strict: true` schema compliance, and Windows TLS 1.3 troubleshooting.
 * **AI Coding Tools Used:** **Gemini** and **Antigravity** (used as AI coding assistants to accelerate implementation and documentation polish under my design, review, and verification).
-* **Review Mode Disclosure:** **FIXTURE mode (`MAPS_MODE=fixture`, `LLM_MODE=fixture`) is the default** so reviewers can run the full app and all 16 tests with **zero API keys**. **LIVE mode (`gpt-6-luna` + Google Maps Geocoding v4, Places New, Routes v2)** has also been verified end-to-end (`6.46s`, `~$0.00036/plan`, `10.0s` timeout fallback).
+* **Review Mode Disclosure:** **FIXTURE mode (`MAPS_MODE=fixture`, `LLM_MODE=fixture`, `npm run dev`) is the default** so reviewers can run the full app and all 31 tests with **zero API keys**. **LIVE mode (`npm run dev:live`, `gpt-6-luna` + Google Maps Geocoding v4, Places New, Routes v2)** has also been verified end-to-end (`3.76s–5.10s` / avg `4.20s` across 5 sequential live calls on `nav-orchestrator-v3`, `~$0.00036/plan`, `10.0s` timeout fallback).
 
 <details>
 <summary><strong>Expand 1-to-1 Coverage Tables: Advanced Capabilities (A–J) & Acceptance Scenarios (All 7)</strong></summary>
@@ -126,27 +134,27 @@ npm test
 
 | ID | Capability | Status | What's Built / v2 Approach | Code & Test Proof | Honest Limit / Next Step |
 |---|---|---|---|---|---|
-| **A** | Trip-planning orchestrator | `Implemented` | Strict 5-tool loop (`geocode_place`, `search_places`, `compute_verified_route`, `request_clarification`, `finalize_trip_draft`), Zod validation, opaque refs, bounded rounds (`6`) & 1x transient Maps retry, versioned drafts, and idempotent `POST /api/trips/confirm`. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/src/ai/tools.ts](server/src/ai/tools.ts), [server/src/routes/trips.ts](server/src/routes/trips.ts), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-05`–`TC-08`, `TC-10`), [Test_Log.md](Test_Log.md) (live `6.46s`, `10.0s` fallback) | Default `AI_TIMEOUT_MS` is `25000` (set `10000` for strict 10s SLA); malformed tool-arg handling (`INVALID_JSON`/`INVALID_ARGS`) lacks a dedicated unit test. |
-| **B** | Constraint solving & multi-objective optimization | `Design Only (v2)` | Basic `deadlineFeasible`/`slackMinutes` check and stored `avoidTolls`/`accessibilityNeed` preferences exist; v2 adds a deterministic constraint solver (`constraints.ts`) for hard/soft rules, opening hours, stop order, and trade-offs. | [server/src/services/eta.ts](server/src/services/eta.ts), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | `avoidTolls` is not wired into Routes API `routeModifiers`, and no conflict-resolution solver, stop reordering, or impossible-deadline test exists yet. |
+| **A** | Trip-planning orchestrator | `Implemented` | Strict 5-tool loop (`geocode_place`, `search_places`, `compute_verified_route`, `request_clarification`, `finalize_trip_draft`, `nav-orchestrator-v3`), parallel read-only tool execution (`Promise.allSettled`, max 5), Zod validation, opaque refs, ±35 km `locationRestriction.rectangle`, server-owned multi-turn `confirmedSelections` + `MISSING_CONFIRMED_SELECTION`/`DUPLICATE_ROUTE_REF` guardrails, backend-derived stop rationales, bounded rounds (`6`) & 1x transient Maps retry, versioned drafts, and idempotent `POST /api/trips/confirm`. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/src/ai/tools.ts](server/src/ai/tools.ts), [server/src/maps/liveGoogleProvider.ts](server/src/maps/liveGoogleProvider.ts), [server/src/routes/trips.ts](server/src/routes/trips.ts), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-05`–`TC-08`, `TC-10`, `TC-17`–`TC-19`, `TC-23`, `TC-26`–`TC-31`), [Test_Log.md](Test_Log.md) (live `3.76s–5.10s`, `10.0s` fallback) | Default `AI_TIMEOUT_MS` is `25000` (set `10000` for strict 10s SLA); v2 adds non-empty `candidateRefs` enforcement when verified candidates exist and dedicated `INVALID_JSON`/`INVALID_ARGS` unit tests. |
+| **B** | Constraint solving & multi-objective optimization | `Design Only (v2)` | Basic `deadlineFeasible`/`slackMinutes` check (including past/sub-minute deadline detection in `TC-25`) and stored `avoidTolls`/`accessibilityNeed` preferences exist; v2 adds a deterministic constraint solver (`constraints.ts`) for hard/soft rules, opening hours, stop order, and trade-offs. | [server/src/services/eta.ts](server/src/services/eta.ts), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-25`), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | `avoidTolls` is not wired into Routes API `routeModifiers`, and no conflict-resolution solver or stop reordering exists yet. |
 | **C** | Real-time conversational voice agent | `Design Only (v2)` | No audio capture or TTS in v1; v2 adds browser STT/TTS with barge-in posting transcripts to `POST /api/trips/plan` while keeping confirmation explicit via `POST /api/trips/confirm`. | [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | Text-only UI in v1; needs streaming audio, barge-in cancellation, and hands-free confirmation UX. |
-| **D** | Persistent, privacy-aware trip memory & personalization | `Implemented` | Consent-gated 3-key preference allowlist (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), generic honoring with explicit override, opt-in trip history (`historyOptIn`), verified saved addresses (1–90d TTL), and atomic `DELETE /api/privacy/data`. | [server/src/routes/preferences.ts](server/src/routes/preferences.ts), [server/src/routes/savedAddresses.ts](server/src/routes/savedAddresses.ts), [server/src/routes/privacy.ts](server/src/routes/privacy.ts), [client/src/components/PreferencesPrivacyTab.tsx](client/src/components/PreferencesPrivacyTab.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-11`–`TC-15`) | Expired rows are filtered at read time (`expires_at > NOW()`); physical cleanup needs a scheduled SQL TTL sweeper. |
-| **E** | Predictive ETA with uncertainty & confidence | `Design Only (v2)` | v1 computes deterministic single-point local ETA with editable stop visit times (fixture Haversine / live `TRAFFIC_UNAWARE`); v2 adds traffic-aware routing, historical calibration, and ETA confidence ranges. | [server/src/services/eta.ts](server/src/services/eta.ts), [server/src/maps/liveGoogleProvider.ts](server/src/maps/liveGoogleProvider.ts), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | Single-point ETA only — no arrival range, confidence score, or traffic/weather uncertainty drivers. |
+| **D** | Persistent, privacy-aware trip memory & personalization | `Implemented` | Consent-gated 3-key preference allowlist (`coffeeChain`, `avoidTolls`, `accessibilityNeed`), generic honoring with explicit override and honest stop rationales, opt-in trip history (`historyOptIn`), verified saved addresses (1–90d TTL), keyed/abort-guarded multi-user React state isolation, and atomic `DELETE /api/privacy/data`. | [server/src/routes/preferences.ts](server/src/routes/preferences.ts), [server/src/routes/savedAddresses.ts](server/src/routes/savedAddresses.ts), [server/src/routes/privacy.ts](server/src/routes/privacy.ts), [client/src/App.tsx](client/src/App.tsx), [client/src/components/PreferencesPrivacyTab.tsx](client/src/components/PreferencesPrivacyTab.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-11`–`TC-15`, `TC-19`) | Expired rows are filtered at read time (`expires_at > NOW()`); physical cleanup needs a scheduled SQL TTL sweeper. |
+| **E** | Predictive ETA with uncertainty & confidence | `Design Only (v2)` | v1 computes deterministic single-point local ETA with editable stop visit times and reconciled leg km (fixture Haversine / live `TRAFFIC_UNAWARE`); v2 adds traffic-aware routing, historical calibration, and ETA confidence ranges. | [server/src/services/eta.ts](server/src/services/eta.ts), [server/src/maps/liveGoogleProvider.ts](server/src/maps/liveGoogleProvider.ts), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | Single-point ETA only — no arrival range, confidence score, or traffic/weather uncertainty drivers. |
 | **F** | Proactive event & disruption intelligence | `Design Only (v2)` | Baseline off-route GPS rerouting (`>75m`) and 1x transient Maps retry exist, not disruption feeds; v2 adds incident/weather polling that proposes versioned reroute drafts for explicit user confirmation. | [server/src/routes/trips.ts](server/src/routes/trips.ts) (baseline `/:id/location`), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | No live traffic incident, closure, or weather feeds and no proactive mid-trip reroute alerts. |
 | **G** | Multimodal scene understanding | `Design Only (v2)` | Not built in v1; v2 adds an authenticated image-upload route (`POST /api/places/sign-check`) with strict MIME/size caps and a server-side vision adapter returning `<untrusted_place_data>`-fenced extractions. | [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | No camera/image upload, sign/entrance OCR, or visual accessibility extraction in v1. |
 | **H** | Retrieval-augmented local knowledge | `Design Only (v2)` | Not built in v1; v2 adds a read-only `search_local_notes` tool querying a PostgreSQL FTS/`pgvector` store under `hariat_app` with `<untrusted_place_data>` fencing and source freshness metadata. | [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | No local notes table, vector/FTS retrieval index, or retrieved-content citation flow in v1. |
-| **I** | Self-checking AI, evaluation & observability | `Partial` | Prompt versioning (`nav-orchestrator-v1`), server-side route/ref/tool self-checks (`UNOWNED_PLACE_REF`, `UNVERIFIED_ROUTE`), anonymized `evaluation_events` (latency, tokens, cost, outcome), redacted error logs, and `16 / 16 PASS` local Vitest/Supertest suite + live smoke script. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/migrations/001_init.sql](server/migrations/001_init.sql), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-01`–`TC-16`), [scripts/smoke-providers.mjs](scripts/smoke-providers.mjs), [Test_Log.md](Test_Log.md) | No `.github/` CI workflow, no offline prompt-comparison CLI benchmark, no malformed tool-output or impossible-deadline tests, and no automated browser E2E. |
-| **J** | AI security & prompt-injection resistance | `Core Implemented` | Strict 5-tool allowlist (no destructive/URL/SQL/shell tools), `<untrusted_place_data>` stripping & fencing, user-scoped opaque refs, `scrypt` + `HttpOnly` sessions, CSRF `Origin` guard, 60/min rate limit, least-privilege `hariat_app` DB role, OpenAI `store: false`, and UGC-free Places field masks. | [server/src/ai/tools.ts](server/src/ai/tools.ts), [server/src/app.ts](server/src/app.ts), [server/src/auth/session.ts](server/src/auth/session.ts), [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-01`, `TC-02`, `TC-05`, `TC-09`, `TC-14`) | Rate limiter is in-memory without a `429` test; `TC-09` tests injection in fixture mode (needs live-LLM red-team eval, malformed-tool tests, Redis rate limit, and TTL sweeper). |
+| **I** | Self-checking AI, evaluation & observability | `Partial` | Prompt versioning (`nav-orchestrator-v3`), server-side route/ref/tool self-checks (`UNOWNED_PLACE_REF`, `UNVERIFIED_ROUTE`, `MISSING_CONFIRMED_SELECTION`, `DUPLICATE_ROUTE_REF`), recursive OpenAI `strict: true` schema test (`TC-24`), 12-prompt adversarial stress suite (`TC-22`), phase timing logs, anonymized `evaluation_events` (latency, tokens, cost, outcome), redacted error logs, and `31 / 31 PASS` local Vitest/Supertest suite + live smoke script. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/migrations/001_init.sql](server/migrations/001_init.sql), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-01`–`TC-31`), [scripts/smoke-providers.mjs](scripts/smoke-providers.mjs), [Test_Log.md](Test_Log.md) | No `.github/` CI workflow, no offline prompt-comparison CLI benchmark, no malformed tool-output unit tests, and no automated browser E2E. |
+| **J** | AI security & prompt-injection resistance | `Core Implemented` | Strict 5-tool allowlist (no destructive/URL/SQL/shell tools), `<untrusted_place_data>` stripping & fencing, user-scoped opaque refs, `scrypt` + `HttpOnly` sessions, CSRF `Origin` guard, keyed/abort-guarded multi-user React state isolation, 60/min rate limit, least-privilege `hariat_app` DB role, OpenAI `store: false`, and UGC-free Places field masks. | [server/src/ai/tools.ts](server/src/ai/tools.ts), [server/src/app.ts](server/src/app.ts), [server/src/auth/session.ts](server/src/auth/session.ts), [client/src/App.tsx](client/src/App.tsx), [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-01`, `TC-02`, `TC-05`, `TC-09`, `TC-14`, `TC-22`, `TC-24`, `TC-31`) | Rate limiter is in-memory without a `429` test; `TC-09` tests injection in fixture mode (needs live-LLM red-team eval, malformed-tool tests, Redis rate limit, and TTL sweeper). |
 
 ### Table 2: Acceptance Scenarios (All 7)
 
 | Scenario | Status | Related Capability | Behavior / Demo Path | Verification Proof | Notes |
 |---|---|---|---|---|---|
-| **Ambiguous request** | `Implemented` | A | Underspecified requests pause in `clarifying` (`v1`) with one question and verified candidate chips; selecting or replying bumps draft to `ready` (`v2`) before explicit `POST /api/trips/confirm` (`Idempotency-Key`). | [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-06`, `TC-07` fixture), [Test_Log.md](Test_Log.md) (Dec 21 live `gpt-6-luna` `6.46s`, `~$0.00036/plan`), [client/src/App.tsx](client/src/App.tsx) | Verified in both fixture (`TC-07`) and live E2E; no trip is committed without explicit confirmation. |
-| **Constraint conflict** | `Partial` | B | Optional arrival deadline computes `deadlineFeasible` / `slackMinutes` and displays an `On Time` or `Misses Deadline` (`X min late`) badge in preview/active cards; unknown accessibility is flagged honestly. | [server/src/services/eta.ts](server/src/services/eta.ts), [client/src/components/RoutePreviewCard.tsx](client/src/components/RoutePreviewCard.tsx), [client/src/components/ActiveTripCard.tsx](client/src/components/ActiveTripCard.tsx) | Basic overrun flag only — no automated impossible-deadline test, no `avoidTolls` routing enforcement, and no trade-off or alternative-stop solver (v2). |
+| **Ambiguous request** | `Implemented` | A | Underspecified requests pause in `clarifying` (`v1`) with one question and verified candidate chips; multi-turn selections accumulate in server-owned `confirmedSelections` (`MISSING_CONFIRMED_SELECTION` / `DUPLICATE_ROUTE_REF` guardrails), unrecognized fixture clauses are flagged explicitly without silent drops, and explicit confirmation (`POST /api/trips/confirm`, `Idempotency-Key`) is required before committing. | [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-06`, `TC-07`, `TC-17`, `TC-18`, `TC-23`, `TC-29`, `TC-31`), [Test_Log.md](Test_Log.md) (Dec 24 live `nav-orchestrator-v3` `3.76s–5.10s`, avg `4.20s`), [client/src/App.tsx](client/src/App.tsx) | Verified in both fixture and live 3-stop E2E; v2 will also enforce non-empty `candidateRefs` when verified candidates exist. |
+| **Constraint conflict** | `Partial` | B | Optional arrival deadline computes `deadlineFeasible` / `slackMinutes` (including past and sub-minute overruns without `0 min` contradiction) and displays `On Time`, `Deadline in Past`, or `Misses Deadline` badges in preview/active cards; wheelchair accessibility status (`Access: Accessible` / `Unknown`) is preserved end-to-end. | [server/src/services/eta.ts](server/src/services/eta.ts), [client/src/components/RoutePreviewCard.tsx](client/src/components/RoutePreviewCard.tsx), [client/src/components/ActiveTripCard.tsx](client/src/components/ActiveTripCard.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-20`, `TC-25`, `TC-30`) | Overrun detection only — no `avoidTolls` routing enforcement and no trade-off or alternative-stop solver (v2). |
 | **Mid-trip change** | `Design Only (v2)` | A, C, F | Active trips currently support manual stop completion (`/:id/stops/:stopId/complete`) and baseline off-route GPS rerouting (`/:id/location`), not conversational mid-trip edits; v2 adds versioned active-trip change drafts. | [server/src/routes/trips.ts](server/src/routes/trips.ts) (baseline `TC-13`, `TC-16`), [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj) | Baseline off-route GPS recalculation (`TC-16`) and stop completion (`TC-13`) do not satisfy natural-language mid-trip stop/destination changes. |
 | **Untrusted place content** | `Implemented` | J | `search_places` strips nested tags and wraps external descriptions in `<untrusted_place_data>`; system instructions treat it as inert data, unregistered tools fail (`UNKNOWN_TOOL`), and live Places masks exclude UGC reviews/photos. | [server/src/ai/tools.ts](server/src/ai/tools.ts), [server/src/maps/fixtureProvider.ts](server/src/maps/fixtureProvider.ts), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-09` fixture), [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md) | Automated proof (`TC-09`) runs against fixture injection payload (`Harbour View Cafe`); server-side fencing & tool allowlist run identically in live mode (live-LLM red-team test is next). |
-| **Provider/model outage** | `Implemented` | A, I | AI timeout/outage aborts in-flight calls and returns `503 fallback_manual` with `preservedOriginRef` + discovered candidates, switching UI to Manual Multi-Stop; transient Maps errors retry once (`retries: 1`), while fatal Maps errors return distinct `502`/`503`. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/src/maps/index.ts](server/src/maps/index.ts), [client/src/App.tsx](client/src/App.tsx), [client/src/components/MapView.tsx](client/src/components/MapView.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-08`, `TC-10` fixture), [Test_Log.md](Test_Log.md) (live `10.0s` -> `503`) | `TC-10` uses fixture `__SIMULATE_TIMEOUT__` alongside live `10,003 ms` verification; `AI_TIMEOUT_MS` defaults to `25000` (configurable to `10000`). |
-| **Personalization control** | `Implemented` | D | `Prefs & Privacy` gates saves on `consentConfirmed: true` + 3-key allowlist; generic requests honor saved preferences while explicit requests override them; history is opt-in; `Delete All My Data` atomically wipes user PII (`confirmDelete: true`). | [server/src/routes/preferences.ts](server/src/routes/preferences.ts), [server/src/routes/privacy.ts](server/src/routes/privacy.ts), [client/src/components/PreferencesPrivacyTab.tsx](client/src/components/PreferencesPrivacyTab.tsx), [client/src/components/HistorySavedTab.tsx](client/src/components/HistorySavedTab.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-11`–`TC-15`) | Cross-user isolation verified (`TC-14`); anonymized `evaluation_events` are preserved across user data purge (`TC-15`). |
+| **Provider/model outage** | `Implemented` | A, I | AI timeout/outage aborts in-flight calls and returns `503 fallback_manual` with `preservedOriginRef` + discovered candidates, switching UI to Manual Multi-Stop; transient Maps errors retry once (`retries: 1`), parallel read-only tool errors isolate cleanly via `Promise.allSettled`, and fatal Maps errors return distinct `502`/`503`. | [server/src/ai/orchestrator.ts](server/src/ai/orchestrator.ts), [server/src/maps/index.ts](server/src/maps/index.ts), [client/src/App.tsx](client/src/App.tsx), [client/src/components/MapView.tsx](client/src/components/MapView.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-08`, `TC-10`, `TC-26` fixture), [Test_Log.md](Test_Log.md) (live `10.0s` -> `503`) | `TC-10` uses fixture `__SIMULATE_TIMEOUT__` alongside live `10,003 ms` verification; `AI_TIMEOUT_MS` defaults to `25000` (configurable to `10000`). |
+| **Personalization control** | `Implemented` | D | `Prefs & Privacy` gates saves on `consentConfirmed: true` + 3-key allowlist; generic requests honor saved preferences while explicit requests override them with accurate stop rationales; history is opt-in; multi-user UI state resets on account switch; `Delete All My Data` atomically wipes user PII (`confirmDelete: true`). | [server/src/routes/preferences.ts](server/src/routes/preferences.ts), [server/src/routes/privacy.ts](server/src/routes/privacy.ts), [client/src/App.tsx](client/src/App.tsx), [client/src/components/PreferencesPrivacyTab.tsx](client/src/components/PreferencesPrivacyTab.tsx), [client/src/components/HistorySavedTab.tsx](client/src/components/HistorySavedTab.tsx), [server/tests/regression.test.ts](server/tests/regression.test.ts) (`TC-11`–`TC-15`, `TC-19`) | Cross-user isolation verified (`TC-14`); anonymized `evaluation_events` are preserved across user data purge (`TC-15`). |
 | **Disruption and uncertainty** | `Design Only (v2)` | E, F | Not implemented in v1; v2 adds live traffic/incident/weather monitoring with confirmed reroute proposals and calibrated ETA intervals explaining uncertainty drivers. | [ARCHITECTURE.md](ARCHITECTURE.md#9-v2-extensibility--capability-roadmap-aj), [client/src/components/ActiveTripCard.tsx](client/src/components/ActiveTripCard.tsx) (baseline simulated off-route demo) | Baseline `Simulate Off-Route GPS (Demo)` (`TC-16`) and single-point `TRAFFIC_UNAWARE` ETA do not cover live disruption alerts or ETA confidence bands. |
 
 </details>
@@ -156,22 +164,25 @@ npm test
 ## System Architecture
 
 ```text
-User Request (React + Vite UI)
+User Request (React + Vite UI — keyed/abort-guarded multi-user state isolation)
   |
   +--> [Express 5 API] Auth (HttpOnly cookies), CSRF Origin check, rate limits, Zod validation
+  |      - Manual origin/stop/destination lookup via Places Text Search (/api/places/resolve)
   |      - Active trip tracking: POST /api/trips/:id/location (off-route >75m recalculation)
   |
-  +--> [AI Orchestrator] OpenAI Responses API (gpt-6-luna) | strict: true tool schemas
-  |      - Tools: geocode_place, search_places, compute_verified_route,
-  |               request_clarification, finalize_trip_draft
-  |      - Untrusted place text wrapped in <untrusted_place_data> tags
+  +--> [AI Orchestrator] nav-orchestrator-v3 | OpenAI Responses API (gpt-6-luna, reasoning: low)
+  |      - Parallel read-only tools (Promise.allSettled, max 5): geocode_place, search_places
+  |      - Sequential stateful tools: compute_verified_route, request_clarification, finalize_trip_draft
+  |      - Server-owned confirmedSelections + MISSING_CONFIRMED_SELECTION / DUPLICATE_ROUTE_REF guardrails
+  |      - Backend-derived stop rationales & <untrusted_place_data> fencing
   |
   +--> [Maps Adapter] Dual-mode: zero-key Fixture Adapter OR Live Google Maps
-  |      - Geocoding v4 (reverse GPS -> "Near ..." label), Places API (New), Routes API v2
-  |      - Server mints opaque originRef / placeRef tokens (blocks LLM coordinate fabrication)
+  |      - Geocoding v4 (reverse GPS -> city-aware "Near ..." label)
+  |      - Places API (New) (active-origin +/-35 km locationRestriction.rectangle + 0-result locationBias fallback)
+  |      - Routes API v2 & server-minted opaque originRef / placeRef tokens
   |
   +--> [PostgreSQL 16] Least-privilege hariat_app role
-         - sessions, trip_drafts (versioned), trips (opt-in history),
+         - sessions, session_place_refs, trip_drafts (versioned), trips (opt-in history),
            saved_addresses, preferences (consent-gated), evaluation_events
 ```
 
@@ -180,17 +191,19 @@ User Request (React + Vite UI)
 ## Core Engineering Techniques
 
 * **Server-Minted Opaque Place References (`server/src/ai/tools.ts`):** Instead of passing raw lat/lng coordinates back and forth with the LLM, the backend issues short-lived `originRef` and `placeRef` tokens scoped to the current user session. The model cannot invent coordinates or reference another user's places.
-* **Explicit Confirmation & Idempotent Saves (`server/src/routes/trips.ts`):** `POST /api/trips/plan` only returns a versioned draft. Committing a trip requires `POST /api/trips/confirm` with `confirmed: true`, a matching draft `version`, and an `Idempotency-Key` header (`409` on stale or duplicate mutations).
-* **Prompt-Injection Isolation (`server/src/ai/orchestrator.ts`):** External place summaries are wrapped in `<untrusted_place_data>` blocks, destructive actions are never registered as LLM tools, and every tool argument is re-validated server-side with Zod.
-* **Privacy-First Location & Data Controls:** GPS origins are reverse-geocoded to generalized `"Near ..."` labels (coarse GPS >150m is rejected with `422`), active-trip GPS updates via `POST /api/trips/:id/location` trigger off-route (>75m) recalculation without overwriting stored origins, preference saves require `consentConfirmed: true` against an explicit key allowlist, trip history is opt-in (`historyOptIn`), and `DELETE /api/privacy/data` wipes user PII while keeping anonymized `evaluation_events`.
+* **Parallel Read-Only Tool Execution & Multi-Turn State Accumulation (`server/src/ai/orchestrator.ts`, `server/src/ai/tools.ts`):** Consecutive read-only lookups (`search_places`, `geocode_place`) execute concurrently via `Promise.allSettled` (capped at 5 per batch) while preserving exact `call_id` ordering and keeping stateful tools sequential. Across multi-turn clarifications on the same draft, the server maintains an append-only, ownership-verified `confirmedSelections` list and rejects any `compute_verified_route` call that omits a confirmed selection (`MISSING_CONFIRMED_SELECTION`) or duplicates a waypoint (`DUPLICATE_ROUTE_REF`).
+* **VPN-Resilient Local Grounding & City-Aware Origin Labels (`server/src/maps/liveGoogleProvider.ts`, `server/src/routes/places.ts`):** GPS origins are reverse-geocoded into privacy-preserving, city-aware `"Near ..."` area labels (e.g., `"Near Earth Sciences, Arctic Ave, St. John's"`) so raw coordinates stay out of prompts. Live Google Places `places:searchText` calls enforce an active-origin ±35 km `locationRestriction.rectangle` hard viewport bound (preventing VPN IP bias) with an automatic single 0-result `locationBias` fallback for intentional out-of-town searches. Manual Origin search (`/api/places/resolve`) also uses Places Text Search so landmarks/POIs and street addresses resolve cleanly.
+* **Backend-Derived Stop Rationales & Honest Accessibility (`server/src/ai/tools.ts`):** Stop badges are computed deterministically by the server (`Matched saved preference (...)`, `Matched explicit request`, `Selected by user`, `Accessible match`, `Nearest verified match`, `Default verified match`) so the model never invents preference claims. `Access: Accessible` / `Access: Unknown` reflects Google Places API (New) `accessibilityOptions` (wheelchair parking/entrance metadata) and is never downgraded by address-only re-geocoding.
+* **Explicit Confirmation, Idempotent Saves & Prompt-Injection Isolation (`server/src/routes/trips.ts`, `server/src/ai/tools.ts`):** `POST /api/trips/plan` only returns a versioned draft; committing requires `POST /api/trips/confirm` with `confirmed: true`, matching `version`, and `Idempotency-Key` (`409` on stale/duplicate mutations). External place text is stripped and wrapped in `<untrusted_place_data>`, destructive actions are never registered as tools, and every tool argument is re-validated in Zod.
 
 ---
 
 ## Real Problems Hit & Solved
 
-* **OpenAI `strict: true` Schema Rejection:** Initial live runs failed because `minimum`/`maximum` bounds on `search_places.maxResults` are rejected by OpenAI's strict JSON schema compiler. **Navigation:** Removed unsupported JSON Schema keywords from the tool definitions, made optional fields nullable (`['integer', 'null']`), and kept numeric bounds enforced server-side in Zod.
-* **10-Second Connect Timeout on Virtual Network Adapter:** Live `fetch()` calls to `api.openai.com` stalled at ~10.6s (`UND_ERR_CONNECT_TIMEOUT`) while `curl -4` succeeded in 1.6s. **Navigation:** Isolated DNS (`172.30.0.1`), TCP (53 ms), and TLS layers—proving the local virtual adapter was dropping Node's larger TLS 1.3 ClientHello packets. Verified clean live execution with `NODE_OPTIONS=--tls-max-v1.2` without hardcoding a TLS downgrade in application code.
-* **Live Multi-Turn Latency vs. 10s Target:** Multi-turn live tool calls (geocode + place search + clarification) occasionally crossed the 10s target. **Navigation:** Raised the default `AI_TIMEOUT_MS` to `25000` (configurable via `.env`) while keeping the `503 fallback_manual` degradation path intact.
+* **OpenAI `strict: true` Schema Rejection:** Initial live runs failed because `minimum`/`maximum` bounds on `search_places.maxResults` are rejected by OpenAI's strict JSON schema compiler. **Resolution:** Removed unsupported JSON Schema keywords from tool definitions, made optional fields nullable (`['integer', 'null']`), enforced numeric bounds in Zod, and locked in a recursive schema compliance regression test (`TC-24`).
+* **10-Second Connect Timeout on Virtual Network Adapter / VPN:** Live `fetch()` calls to `api.openai.com` stalled at ~10.6s (`UND_ERR_CONNECT_TIMEOUT`) while `curl -4` succeeded in 1.6s. **Resolution:** Isolated DNS, TCP, and TLS layers to confirm the local virtual adapter was dropping Node's larger TLS 1.3 ClientHello packets, then built `npm run dev:live` (`server/scripts/dev-live.mjs`) to automatically apply `NODE_OPTIONS=--tls-max-v1.2` on Windows without downgrading TLS in application code.
+* **VPN IP Bias & Multi-Turn Selection Drops in Live Multi-Stop Runs:** Under a VPN, unbounded Places searches drifted out of province, and multi-turn clarifications could overwrite earlier candidate lists or lose previously chosen stops. **Resolution:** Added the active-origin ±35 km `locationRestriction.rectangle` (with 0-result `locationBias` fallback), city-aware `"Near ..."` reverse-geocode labels, server-owned `confirmedSelections` accumulation, and `MISSING_CONFIRMED_SELECTION` / `DUPLICATE_ROUTE_REF` route guardrails (`TC-27`, `TC-31`).
+* **Live Multi-Turn Latency Optimization:** Multi-turn live planning initially hovered around 6–10s. **Resolution:** Parallelized read-only tool batches (`Promise.allSettled`, max 5) and set `reasoning: { effort: 'low' }` on `gpt-6-luna` (`/v1/responses`), bringing live `nav-orchestrator-v3` runs down to **3.76s–5.10s** (avg **4.20s**) across 5 sequential calls under an active out-of-province VPN while keeping `AI_TIMEOUT_MS=25000` (configurable to `10000`) and `503 fallback_manual` intact.
 
 ---
 
@@ -201,10 +214,10 @@ User Request (React + Vite UI)
 | OS & Hardware | Windows 11 / AMD Ryzen 5 5600H / 12 GB RAM | Local development & test host |
 | Node.js / TypeScript | Node 20+ / Express 5 | Backend API & AI orchestration |
 | PostgreSQL | PostgreSQL 16 (`hariat_app` least-privilege role) | Sessions, drafts, trips, preferences, telemetry |
-| React / Vite | React + Vite | Web client & map/trip UI |
-| OpenAI SDK | Responses API (`gpt-6-luna`) | Structured tool-calling planner |
+| React / Vite | React 19 + Vite 6 + TypeScript | Web client & map/trip UI |
+| OpenAI SDK | Responses API (`gpt-6-luna`, `reasoning: { effort: 'low' }`) | Structured tool-calling planner (`nav-orchestrator-v3`) |
 | Google Maps APIs | Geocoding v4, Places (New), Routes v2 | Live geospatial verification (fixture-backed locally) |
-| Vitest / Supertest | 16-case regression suite | Automated API, security & fallback verification |
+| Vitest / Supertest | 31-case regression suite (`~2.03s`) | Automated API, security, guardrail & fallback verification |
 
 ---
 
@@ -213,19 +226,20 @@ User Request (React + Vite UI)
 * **Manual PostgreSQL Role & Schema Bootstrap:** Although `docker-compose.yml` is included to start PostgreSQL 16, creating the least-privilege roles and applying `server/migrations/001_init.sql` is still a one-time manual step.
 * **Read-Time TTL Filtering over Background Sweeper:** Expired rows in `sessions`, `trip_drafts`, `trips`, and `idempotency_keys` are filtered out on reads (`expires_at > NOW()`), but physical deletion from disk still needs a scheduled background SQL job.
 * **25s Live Timeout Default:** Prioritizes completing real multi-turn tool calls over aggressively aborting at 10s; can be dialed back to `10000` in `.env` for strict latency budgets.
-* **Fixture Mode vs. Live Traffic:** Default `fixture` mode uses deterministic local data so reviewers can test without billing keys; live traffic and real place discovery require `MAPS_MODE=live` and `LLM_MODE=live`.
+* **Fixture Mode vs. Live Traffic:** Default `fixture` mode uses deterministic local St. John's data so reviewers can test without billing keys; live open-ended natural language and real place discovery require `npm run dev:live` (`MAPS_MODE=live`, `LLM_MODE=live`).
+* **Accessibility Badge Scope:** `Access: Accessible` / `Access: Unknown` reflects Google Places API (New) `accessibilityOptions` (wheelchair parking/entrance metadata only), not full venue accessibility audits.
 
 ---
 
 ## Future Plans & Next Explorations (v2+)
 
-* **Automated Docker DB Init:** Mount an auto-init script into `docker-compose.yml` so PostgreSQL roles and `001_init.sql` initialize automatically on first boot.
-* **Scheduled TTL Cleanup Job:** Add a background worker to physically purge expired sessions, drafts, and idempotency keys.
+* **v2 UX & Orchestrator Polish:** Add live autocomplete dropdowns on manual origin/stop/destination search, clearer wheelchair badge copy (explicitly clarifying wheelchair parking/entrance metadata), and server-side non-empty `candidateRefs` enforcement whenever verified candidates exist for a clarification turn.
+* **Automated Docker DB Init & TTL Sweeper:** Mount an auto-init script into `docker-compose.yml` for `hariat_owner`/`hariat_app` + `001_init.sql`, and add a scheduled SQL sweeper to physically purge expired rows.
 * **Expanded AI Capabilities:** Multi-objective route optimization (hard/soft constraints), real-time voice input with barge-in, predictive ETA ranges, live disruption rerouting, vision-based sign/entrance extraction, and local RAG notes. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for how each plugs into the current backend.
 
 ---
 
 ## Deep-Dive Docs
-* [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Component contracts, database schema, live metrics, and v2 capability integration design.
-* [`SECURITY_PRIVACY.md`](./SECURITY_PRIVACY.md) — Threat model, prompt-injection controls, data minimization, and deletion guarantees.
-* [`Test_Log.md`](./Test_Log.md) — Full mapping of all 16 automated tests (`TC-01`–`TC-16`) plus live E2E smoke test results.
+* [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Component contracts, `FIXTURE` vs. `LIVE` boundaries, viewport grounding, database schema, live metrics, and v2 capability integration design.
+* [`SECURITY_PRIVACY.md`](./SECURITY_PRIVACY.md) — Threat model, prompt-injection controls, multi-user React state isolation, data minimization, and deletion guarantees.
+* [`Test_Log.md`](./Test_Log.md) — Full mapping of all 31 automated tests (`TC-01`–`TC-31`) plus verified `nav-orchestrator-v3` live E2E smoke test results.

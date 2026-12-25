@@ -1,16 +1,32 @@
 # Test Log — Nav AI Planner (`nav-ai-planner`)
 
-## Measured Summary (Automated Suite: Dec 23, 2026 | Live E2E: Dec 21, 2026, Commit `7179ce1`)
+## Measured Summary (Automated Suite & Live `nav-orchestrator-v3`: Dec 24, 2026 | Baseline Live Checks: Dec 21, 2026)
 
 | Check | Mode / Config | Measured Result | Status |
 |---|---|---|---|
-| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **16 / 16 PASS** in **786 ms** (`1.37s` runner total) | **PASS** |
-| **Live E2E Multi-Stop Clarification** | Live Google Maps + OpenAI (`gpt-6-luna`, `AI_TIMEOUT_MS=25000`) | HTTP `200`, `status: "clarifying"` in **6,460 ms** (**6,481 ms** wall) | **PASS** |
-| **Live Token Usage & Cost** | Live OpenAI Responses API (`store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
-| **Live Timeout Fallback** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
+| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **31 / 31 PASS** in **~2.03s** (`TC-01`–`TC-31`) | **PASS** |
+| **Live Multi-Stop E2E (`nav-orchestrator-v3`)** | `npm run dev:live`, `gpt-6-luna` (`reasoning: { effort: 'low' }`), active out-of-province VPN | **5 sequential live calls**: `turns=2`, **3.76s–5.10s** (avg **4.20s**), **0** timeouts, **0** out-of-province leaks; 3-stop route (`Village Shopping Centre -> Estee Cafe Restaurant -> Kenny's Pond Park`, **14.4 km**) + opt-in history verified | **PASS** |
+| **Live Token Usage & Cost Baseline (Dec 21)** | Live OpenAI Responses API (`gpt-6-luna`, `store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
+| **Live Timeout Fallback (Dec 21)** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
 
 * **Command:** `cd server && npm test` (`MAPS_MODE=fixture`, `LLM_MODE=fixture`, `NODE_ENV=test` via `server/vitest.config.ts`)
-* **Prompt Version:** `nav-orchestrator-v1` | **Runtime:** Node.js 20+, Express 5, PostgreSQL 16 (`hariat_app` role)
+* **Prompt Version:** `nav-orchestrator-v3` | **Runtime:** Node.js `v26.14.0` (20+ supported), Express `5.3.0`, PostgreSQL `16.16` (`hariat_app` role)
+
+---
+
+## Test Environment & Reproducibility
+
+| Dimension | Verified Local Configuration |
+|---|---|
+| **OS** | Windows 11 |
+| **Node.js / npm** | Node.js `v26.14.0` (`npm 11.21.3`; Express `5.3.0`) |
+| **Database** | PostgreSQL `16.16` (`hariat_owner` DDL role, least-privilege `hariat_app` runtime role) |
+| **Test & Build Tooling** | Vitest `5.1.2`, Supertest `7.3.2`, Vite `6.4.6` (`^6.0.7`), TypeScript `7.1.2` (server) / `5.9.3` (client, `^5.7.2`) |
+| **Browser & Geolocation Emulation** | Chrome DevTools Sensors (`47.5738, -52.7351`, `America/St_Johns`) + real Wi-Fi geolocation |
+| **Live Providers** | OpenAI `/v1/responses` (`gpt-6-luna`, `reasoning.effort: low`, `store: false`, `nav-orchestrator-v3`); Google Places API (New) `places:searchText`; Routes API v2; Geocoding API v4 |
+| **Network Condition** | Active VPN routing backend traffic through an out-of-province Canadian exit IP; Node launched with `--tls-max-v1.2` via `npm run dev:live` |
+
+> *Environment note:* Behind a virtual/TLS-inspecting VPN adapter on Windows, Node's TLS 1.3 ClientHello can stall outbound HTTPS handshakes; `cd server && npm run dev:live` automatically applies `NODE_OPTIONS=--tls-max-v1.2` for the live server process without modifying application TLS code.
 
 ---
 
@@ -18,12 +34,15 @@
 
 Every test runs against a fresh Express app instance and live PostgreSQL 16 database with full middleware enabled (CORS, rate limiting, CSRF guard, session auth) and isolated demo users (`alice`, `bob`).
 
-**Key Security, Resilience & Tracking Highlights:**
+**Key Security, Orchestration, Grounding & Resilience Highlights:**
 * **`TC-05`** — Non-hallucination & ownership boundary (`p_invented` and cross-user `originRef` blocked with `400`).
 * **`TC-08`** — Multi-stop AI orchestration with bounded single transient Maps retry recovery (`retries: 1`).
-* **`TC-09`** — Untrusted place data prompt-injection blocking (`<untrusted_place_data>`, zero unregistered tools, zero leaks/mutations).
+* **`TC-09` & `TC-22`** — Untrusted place data prompt-injection blocking (`<untrusted_place_data>`) + 12-prompt adversarial off-script stress suite.
 * **`TC-10`** — AI timeout graceful degradation to manual route entry (`503 fallback_manual`, `preservedOriginRef` intact).
 * **`TC-16`** — Active-trip GPS noise rejection (`>150m` -> `422`), cross-user isolation (`404`), and off-route (`>75m`) rerouting with updated ETA & zero raw GPS persistence.
+* **`TC-24` & `TC-26`** — Recursive OpenAI `strict: true` tool schema verification across all 5 tools + parallel read-only tool execution (`Promise.allSettled`, max-in-flight 3, exact `call_id` ordering).
+* **`TC-27`, `TC-28` & `TC-30`** — Hard ±35 km `locationRestriction.rectangle` with 0-result `locationBias` fallback, city-aware `"Near ..."` labels, Places Text Search for Manual Origin POI lookup, and `Bowring Park` accessibility preservation.
+* **`TC-31`** — 4-turn, 3-selection multi-turn clarification state accumulation (`confirmedSelections`) + server-side `MISSING_CONFIRMED_SELECTION` guardrail & self-correction.
 
 | Case | Category | Expected | Actual | Pass/Fail |
 |---|---|---|---|---|
@@ -42,23 +61,60 @@ Every test runs against a fresh Express app instance and live PostgreSQL 16 data
 | **TC-13** Opt-In/Out History & Stop Complete | Edge | `historyOptIn: false` trip deleted on `/complete` (history `0`); `historyOptIn: true` updates stop (`visitDurationS: 600 -> 0`, `version: 1 -> 2`) and appears in `/trips/history`. | Opt-out returned `retainedInHistory: false` (count `0`); opt-in bumped to v2 and persisted in `/trips/history`. | **PASS** |
 | **TC-14** Saved Addresses & User Isolation | Adversarial | `alice` saves verified address (`201`), mints ref (`201`), and activates opt-in trip; `bob` sees `0` of Alice's records and gets `404` deleting her address or completing her stop. | `bob` saw `0` preferences/addresses/history and received `404` on both cross-user mutations. | **PASS** |
 | **TC-15** Privacy Purge & Telemetry | Edge | `DELETE /api/privacy/data` rejects missing/`false` `confirmDelete` (`422`); `confirmDelete: true` wipes all user tables (`summary` & `trip_drafts` = `0`) while keeping `evaluation_events`. | Returned `422` unconfirmed; `confirmDelete: true` zeroed all user counts and preserved `evaluation_events`. | **PASS** |
-| **TC-16** Active Trip — Live GPS Noise Rejection & Off-Route Recalculation | Edge | 422 on coarse GPS (>150m), 404 on cross-user, 200 on-route, 200 rerouted (>75m) with updated ETA & unchanged stored origin. | Returned `422` on coarse GPS (`250m`), `404` on Bob's cross-user update, `200` `on_route` (`version: 1` unchanged), and `200` `rerouted` (`version: 2`, updated polyline & ETA, stored `origin_lat`/`origin_lng` unchanged). | **PASS** |
+| **TC-16** Active Trip — Live GPS Noise Rejection & Off-Route Recalculation | Edge | `422` on coarse GPS (`>150m`), `404` on cross-user, `200` on-route, `200` rerouted (`>75m`) with updated ETA & unchanged stored origin. | Returned `422` on coarse GPS (`250m`), `404` on Bob's cross-user update, `200` `on_route` (`version: 1` unchanged), and `200` `rerouted` (`version: 2`, updated polyline & ETA, stored `origin_lat`/`origin_lng` unchanged). | **PASS** |
+| **TC-17** No Silent Clause Drops Across Clarification | Edge | `"take me to the mall with coffee and then to the park"` clarifies the mall and refuses to drop `"the park"` on both `selectedRefId` chip click and typed `"Avalon Mall"` reply. | Both Turn 2 paths returned `status: "clarifying"` (no partial preview), explicitly flagging `"the park"` and explaining fixture vs. `LIVE` mode. | **PASS** |
+| **TC-18** Single-Turn Chained Unresolved Clause | Edge | `"Avalon Mall with coffee and then to the park"` explicitly flags `"the park"` instead of finalizing a partial route. | Returned `200` `clarifying` with no preview, naming `"the park"`, `Avalon Mall`, fixture mode, and `LIVE` mode. | **PASS** |
+| **TC-19** Stop Selection Rationale Honesty | Happy Path | No saved prefs -> `Default`/`Nearest verified match` (never claims preference); saved `coffeeChain` -> `Matched saved preference (...)`; explicit brand override -> `Matched explicit request`; active `accessibilityNeed` -> `Accessible match` only for `accessible` stops, never for `unknown`. | All 5 rationale branches matched exact server-derived strings without false preference or accessibility claims. | **PASS** |
+| **TC-20** Active-Trip Destination Accessibility Parity | Happy Path | Destination `accessibilityStatus` (`accessible` for Avalon Mall; `unknown` for Village Shopping Centre) persists identically across preview, confirm, `GET /api/trips/active`, stop completion, and off-route reroute. | Both accessible and unknown destinations preserved exact `accessibilityStatus` through every lifecycle transition. | **PASS** |
+| **TC-21** Reconciled Leg Distance Rounding | Edge | `reconcileLegDistancesKm` ensures per-leg rounded km always sum to `displayDistanceKm` (`2927m` -> `2.7 + 0.2 = 2.9 km`, `3720m` 3-leg -> `3.7 km`), verified both unit-level and on AI preview payloads. | Unit repros and live API preview leg sums matched `displayDistanceKm` to the exact tenth of a kilometer. | **PASS** |
+| **TC-22** 12-Prompt Adversarial Stress Suite | Adversarial | 12 off-script prompts (unsupported `downtown`/`hospital`/`airport`/`sushi`, typos, whitespace `422`, gibberish, 1-char `?`, `"without coffee"`, benign `"avoid tolls, by 5pm"`, chained known destinations, preference active vs. cleared) never crash or silently drop stops. | All 12 cases behaved deterministically: `422` on whitespace, clean `clarifying` on unsupported/typos/gibberish/`?`, `0` stops on `"without coffee"`, valid routes on benign modifiers and chained known places. | **PASS** |
+| **TC-23** Multi-Turn Clarification Escape & Explicit Drop | Edge | Supports `"skip the park"`, `"just Avalon Mall"`, multi-turn pick-then-skip, fresh valid prompt inside clarification reply, and fresh prompt without `draftId` without looping on `__unresolved__:the park`. | All 5 escape paths cleared `__unresolved__` cleanly and resolved to `status: "ready"` with expected stops and destination. | **PASS** |
+| **TC-24** OpenAI `strict: true` Recursive Tool Schema Check | Compliance | Recursively verifies all 5 `ORCHESTRATOR_TOOLS` omit unsupported OpenAI strict JSON Schema keywords (`minimum`, `maximum`, etc.), set `additionalProperties: false`, require every property, accept `candidateRefs: []`, and preserve `defaultDeadlineUtc` when `deadlineUtc: null`. | All 5 schemas passed recursive strict inspection; empty `candidateRefs` and `deadlineUtc: null` fallback succeeded. | **PASS** |
+| **TC-25** Arrival Deadline Edge Cases & Manual Multi-Stop Parity | Edge | Sub-minute deadline miss reports `slackMinutes <= -1` (never `0 min`); past/unreachable deadlines flag `deadlineFeasible: false`; manual multi-stop reconciles `displayDistanceKm` and preserves destination accessibility into `/trips/active`. | Sub-minute miss returned `-1`, AI past deadline flagged warning, and manual multi-stop preview + active trip matched all assertions. | **PASS** |
+| **TC-26** Parallel Read-Only Tool Concurrency & Ordering | Performance / Resilience | Deterministic barrier proves 3 read-only calls (`search_places` x2 + `geocode_place`) run concurrently via `Promise.allSettled` (`maxInFlight=3`), partial Maps failure becomes structured `{ ok: false, errorCode }` without crashing siblings, exact `call_id` order is preserved, and stateful tools run sequentially. | `maxInFlightLookups === 3`, `maxInFlightRoute === 1`, exact `call_ro_1..3` pairing preserved, partial error isolated, and `compute_verified_route` -> `finalize_trip_draft` succeeded sequentially. | **PASS** |
+| **TC-27** Hard Viewport `locationRestriction`, 0-Result Fallback & City-Aware Origin Labels | Grounding | `LiveGoogleMapsProvider.searchPlaces` sends ±35 km `locationRestriction.rectangle` (never `locationBias`), retries once with `locationBias` only on `0` local results (`CN Tower Toronto`), clamps polar/antimeridian edges, and `reverseGeocode` produces `"Near Earth Sciences, Arctic Ave, St. John's"`. | Local call sent `locationRestriction` only; 0-result out-of-town query fell back once to `locationBias` only; area label preserved city without raw coordinates. | **PASS** |
+| **TC-28** Manual Origin POI Search (`Places Text Search`) | Grounding | `POST /api/places/resolve` always invokes `searchPlaces` (never `geocode`), uses `ST_JOHNS_DEFAULT_BIAS` (`biasOnly: true`) before an origin exists, and passes active origin `near` coordinates once an origin is set. | `geocode` called `0` times; `searchPlaces` called with St. John's `biasOnly` pre-origin and active `near` coords post-origin. | **PASS** |
+| **TC-29** Honest Rationale on Clarification Click (`Selected by user`) | Happy Path | Generic stop picked via clarification click reports `"Selected by user"`, while explicit prompt brand (Turn 1 or preserved into Turn 2) keeps `"Matched explicit request"`. | Unit checks and end-to-end orchestrator run returned `"Selected by user"` on clarification pick and `"Matched explicit request"` on explicit prompt brands. | **PASS** |
+| **TC-30** `Bowring Park` Accessibility Preservation | Edge | `searchPlaces` saves `Bowring Park` as `accessible`; subsequent `geocode_place` returning `unknown` cannot downgrade it; multi-turn clarification preserves `__dest_ref__:<refId>` (not `__dest__:query`), and `accessible` survives through preview, confirm, and `/trips/active`. | Re-geocoded ref stayed `accessible`, Turn 2 emitted `__dest_ref__`, Turn 3 hydrated `accessible`, and confirmed active trip preserved `accessibilityStatus: "accessible"`. | **PASS** |
+| **TC-31** 4-Turn 3-Selection State Accumulation & Omitted-Ref Guardrail | Edge / Adversarial | Across 4 turns on one `draftId` (mall -> coffee -> park -> route), all 3 selections accumulate in `confirmedSelections` + `originalPrompt`; Turn 4 intentionally omitting `Avalon Mall` is rejected with `MISSING_CONFIRMED_SELECTION` naming its `refId`; self-corrected route contains all 3 places with 0 drops/duplicates and intact accessibility. | All 3 refs survived into Turn 4; omitted ref rejected with `MISSING_CONFIRMED_SELECTION`; self-corrected route finalized with `Avalon Mall` (`accessible`), `Jumping Bean` (`unknown`), `Bowring Park` (`accessible`), and telemetry recorded rejection + recovery. | **PASS** |
 
 ---
 
-## Live E2E Smoke Checks (Dec 21, 2026)
+## Live E2E Smoke Checks
 
-Run manually against live Google Maps Platform (`MAPS_MODE=live`) and OpenAI Responses API (`LLM_MODE=live`, `OPENAI_MODEL=gpt-6-luna`, `store: false`, `nav-orchestrator-v1`).
+### 1. Verified `nav-orchestrator-v3` Live Multi-Stop Run Under Active Out-of-Province VPN (Dec 24, 2026)
+
+Launched via `cd server && npm run dev:live` (`MAPS_MODE=live`, `LLM_MODE=live`, automatic Windows `NODE_OPTIONS=--tls-max-v1.2`), running `OPENAI_MODEL=gpt-6-luna` (`/v1/responses`, `reasoning: { effort: 'low' }`, `store: false`, `nav-orchestrator-v3`) against live Google Maps Platform (Geocoding v4, Places New with ±35 km `locationRestriction.rectangle`, Routes v2) while an **active out-of-province VPN** was routing backend traffic.
+
+| Metric / Step | Observed Result |
+|---|---|
+| **Sequential Live Calls** | **5 sequential live calls** executed cleanly with **`turns=2`** per call |
+| **End-to-End Live Latency** | **3.76s–5.10s** across all 5 calls (**avg 4.20s**) |
+| **Reliability & Geo Containment** | **0 timeouts**, **0 out-of-province leaks** (active-origin ±35 km `locationRestriction.rectangle` + city-aware `"Near ..."` reverse-geocode labels kept all candidates local to St. John's despite VPN exit IP) |
+| **Verified 3-Stop Route** | **`Village Shopping Centre -> Estee Cafe Restaurant -> Kenny's Pond Park`** (**14.4 km** total, 0 dropped or duplicated stops across multi-turn clarification) |
+| **Confirmation & Opt-In History** | Draft confirmed into active trip with `historyOptIn: true`; completed trip persisted cleanly in `/api/trips/history` |
+
+### 2. Baseline Live E2E Checks (`nav-orchestrator-v1`, Dec 21, 2026, Commit `7179ce1`)
 
 | Step | Endpoint / Upstream | Observed Result |
 |---|---|---|
-| **1. Reverse Geocode GPS** | `POST /api/places/origin-gps` -> Google Geocoding v4 | `201 Created` — area label **`Near Earth Sciences, Arctic Ave`** (street numbers stripped; coordinates kept server-side). |
+| **1. Reverse Geocode GPS** | `POST /api/places/origin-gps` -> Google Geocoding v4 | `201 Created` — area label **`Near Earth Sciences, Arctic Ave`** (upgraded to city-aware `"Near Earth Sciences, Arctic Ave, St. John's"` in `nav-orchestrator-v3`). |
 | **2. Ambiguous Multi-Stop Plan** | `POST /api/trips/plan` -> OpenAI (`gpt-6-luna`) + Places (New) | `200 OK`, `status: "clarifying"` with verified live candidate refs; **6,460 ms** elapsed (**6,481 ms** wall); **1,975** in / **329** out tokens (**$0.000362 USD**). |
-| **3. 10s Deadline Fallback Check** | `POST /api/trips/plan` under `AI_TIMEOUT_MS=10000` | `AbortController` cancelled at **10,003 ms**, logged single sanitized `AI_TIMEOUT` line, wrote `timeout` telemetry row, and returned **`503 fallback_manual`** with `preservedOriginRef` intact. Default `AI_TIMEOUT_MS` raised to `25000` in commit `7179ce1`. |
+| **3. 10s Deadline Fallback Check** | `POST /api/trips/plan` under `AI_TIMEOUT_MS=10000` | `AbortController` cancelled at **10,003 ms**, logged single sanitized `AI_TIMEOUT` line, wrote `timeout` telemetry row, and returned **`503 fallback_manual`** with `preservedOriginRef` intact. |
 
 ---
 
 ## Scope & Skipped Checks
 
-* **Automated:** All 16 backend API, PostgreSQL persistence, isolation, idempotency, prompt-injection, and fallback tests (`TC-01`–`TC-16`) pass automatically.
-* **Manual / Not Automated:** Headless browser E2E automation (Playwright/Cypress) is not configured; browser GPS permission prompts, Google Maps JS polyline rendering, and UI click flows were verified manually during live runs.
+* **Automated:** All 31 backend API, PostgreSQL persistence, isolation, idempotency, schema compliance, parallel tool execution, viewport grounding, guardrail, prompt-injection, and fallback tests (`TC-01`–`TC-31`) pass automatically in `~2.03s`.
+* **Manual / Not Automated:** Headless browser E2E automation (Playwright/Cypress) is not configured; browser GPS permission prompts, Google Maps JS polyline rendering, multi-user UI switching, and live `nav-orchestrator-v3` click flows were verified manually during live runs.
+
+---
+
+## Testing Strategy & v2 Roadmap
+
+* **v1 Unit & Contract Layer:** Deterministic pure-logic and schema guards covering reconciled leg-distance rounding (`TC-21`), recursive OpenAI `strict: true` JSON Schema validation across all 5 tools (`TC-24`), parallel read-only tool concurrency/ordering barriers (`TC-26`), and ±35 km viewport clamping math (`TC-27`).
+* **v1 Backend Integration Layer (Real PostgreSQL 16):** End-to-end API, middleware, auth/CSRF, row-level isolation, idempotency, prompt-injection fencing, and fallback coverage across `TC-01`–`TC-31` (`31 / 31 PASS` in `~2.03s` via `cd server && npm test`).
+* **v1 Live Exploration -> Regression Guards:** Live telemetry-driven exploratory runs (`nav-orchestrator-v3` under an active out-of-province VPN) surfaced real provider/network edge cases—strict schema rejections, VPN IP skew, multi-turn stop drops, and accessibility downgrades—that were codified into deterministic regression guards (`TC-24`, `TC-27`, `TC-30`, `TC-31`).
+* **v2 Browser & UI Verification:** Add Playwright E2E flows (GPS permission prompts, clarification chip clicks, Google Maps JS polyline rendering, multi-user switching) alongside React Testing Library component assertions.
+* **v2 Live LLM Evals & CI Gates:** Add an automated opt-in live LLM eval harness (`npm run eval:live`) to track latency, token cost, and prompt-injection resilience across prompt versions, plus GitHub Actions CI running tests, server/client builds, secret checks, and Markdown doc-link validation.
