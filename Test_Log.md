@@ -1,30 +1,34 @@
 # Test Log — Nav AI Planner (`nav-ai-planner`)
 
-## Measured Summary (Automated Suite & Live `nav-orchestrator-v3`: Dec 24, 2026 | Baseline Live Checks: Dec 21, 2026)
+## Measured Summary (`v1.2.0` CI-Verified Infrastructure + Live `nav-orchestrator-v3` Checks)
 
 | Check | Mode / Config | Measured Result | Status |
 |---|---|---|---|
-| **Automated Regression Suite** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **31 / 31 PASS** in **~2.03s** (`TC-01`–`TC-31`) | **PASS** |
-| **Live Multi-Stop E2E (`nav-orchestrator-v3`)** | `npm run dev:live`, `gpt-6-luna` (`reasoning: { effort: 'low' }`), active out-of-province VPN | **5 sequential live calls**: `turns=2`, **3.76s–5.10s** (avg **4.20s**), **0** timeouts, **0** out-of-province leaks; 3-stop route (`Village Shopping Centre -> Estee Cafe Restaurant -> Kenny's Pond Park`, **14.4 km**) + opt-in history verified | **PASS** |
-| **Live Token Usage & Cost Baseline (Dec 21)** | Live OpenAI Responses API (`gpt-6-luna`, `store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
-| **Live Timeout Fallback (Dec 21)** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
+| **Backend Automated Suite (`cd server && npm test`)** | Fixture (`Vitest 5.1.2` + `Supertest 7.3.2`, PostgreSQL 16) | **41 / 41 PASS** (`31` DB/API regression `TC-01`–`TC-31` in `~2.03s` + `10` eval grader unit tests in `server/tests/evalGrader.test.ts`) | **PASS** |
+| **Headless Browser E2E Suite (`cd e2e && npm test`)** | Fixture (`@playwright/test ^1.52.0`, headless Chromium, `--retries=0`) | **4 / 4 PASS** (`E2E-01`–`E2E-04`: preview-to-active parity, multi-user isolation, bounded `AI_TIMEOUT` fallback, opt-in history & privacy purge) | **PASS** |
+| **Opt-In Eval Harness Dry-Run (`cd server && npm run eval:live -- --fixture`)** | Fixture dry-run (zero paid API calls, `nav-orchestrator-v3`) | **5 / 5 PASS** (`EVAL-01`–`EVAL-05`: latency, geo-containment, no dropped/duplicate stops, accessibility preservation, brand override) | **PASS** |
+| **Doc & Hygiene Gate (`node scripts/check-docs.mjs`)** | Static Markdown, anchor, GFM table, local-path & secret scan | **0** broken links/anchors, **0** table mismatches, **0** local paths, **0** secret leaks | **PASS** |
+| **GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))** | CI #1 (`e1f4272`), `ubuntu-latest`, Node 24 LTS, Docker Compose Postgres 16 | **PASS** in **1m 1s** (Postgres 16 + `hariat_app` least-privilege check, 41 Vitest tests, 5 eval dry-run checks, server/client builds, 4 Playwright E2E tests, hygiene & `.env` checks) | **PASS** |
+| **Live Multi-Stop E2E (`nav-orchestrator-v3`, Dec 24, 2026)** | `npm run dev:live`, `gpt-6-luna` (`reasoning: { effort: 'low' }`), active out-of-province VPN | **5 sequential live calls**: `turns=2`, **3.76s–5.10s** (avg **4.20s**), **0** timeouts, **0** out-of-province leaks; 3-stop route (`Village Shopping Centre -> Estee Cafe Restaurant -> Kenny's Pond Park`, **14.4 km**) + opt-in history verified | **PASS** |
+| **Live Token Usage & Cost Baseline (Dec 21, 2026)** | Live OpenAI Responses API (`gpt-6-luna`, `store: false`, `nav-orchestrator-v1`) | **1,975** input / **329** output tokens — **$0.000362 USD** | **PASS** |
+| **Live Timeout Fallback (Dec 21, 2026)** | Live multi-round under `AI_TIMEOUT_MS=10000` | Aborted at **10,003 ms** -> HTTP `503` `fallback_manual` (`preservedOriginRef` intact) | **PASS** |
 
-* **Command:** `cd server && npm test` (`MAPS_MODE=fixture`, `LLM_MODE=fixture`, `NODE_ENV=test` via `server/vitest.config.ts`)
-* **Prompt Version:** `nav-orchestrator-v3` | **Runtime:** Node.js `v26.14.0` (20+ supported), Express `5.3.0`, PostgreSQL `16.16` (`hariat_app` role)
+* **Commands:** `cd server && npm test` · `cd e2e && npm test` · `cd server && npm run eval:live -- --fixture` · `node scripts/check-docs.mjs`
+* **Prompt Version:** `nav-orchestrator-v3` | **Runtime:** Node.js `20+` supported (local `v26.14.0`, CI validated on **Node 24 LTS**), Express `5.3.0`, PostgreSQL `16` (`hariat_app` least-privilege role)
 
 ---
 
 ## Test Environment & Reproducibility
 
-| Dimension | Verified Local Configuration |
+| Dimension | Verified Configuration |
 |---|---|
-| **OS** | Windows 11 |
-| **Node.js / npm** | Node.js `v26.14.0` (`npm 11.21.3`; Express `5.3.0`) |
-| **Database** | PostgreSQL `16.16` (`hariat_owner` DDL role, least-privilege `hariat_app` runtime role) |
-| **Test & Build Tooling** | Vitest `5.1.2`, Supertest `7.3.2`, Vite `6.4.6` (`^6.0.7`), TypeScript `7.1.2` (server) / `5.9.3` (client, `^5.7.2`) |
-| **Browser & Geolocation Emulation** | Chrome DevTools Sensors (`47.5738, -52.7351`, `America/St_Johns`) + real Wi-Fi geolocation |
+| **Local OS / CI Runner** | Windows 11 (local) / `ubuntu-latest` (GitHub Actions CI #1 `e1f4272`, `1m 1s`) |
+| **Node.js / npm** | Node.js `20+` supported (local `v26.14.0`, CI validated on **Node 24 LTS**; Express `5.3.0`) |
+| **Database** | PostgreSQL `16` (`docker-compose.yml` `postgres:16-alpine` on loopback `127.0.0.1:5433` with [`docker/postgres/init.sql`](docker/postgres/init.sql) auto-provisioning `hariat_owner` DDL & least-privilege `hariat_app` runtime roles; also tested on native PostgreSQL `16.16`) |
+| **Test & Build Tooling** | Vitest `5.1.2`, Supertest `7.3.2`, Playwright `@playwright/test ^1.52.0` (headless Chromium), Vite `6.4.6` (`^6.0.7`), TypeScript `7.1.2` (server) / `5.9.3` (client, `^5.7.2`) |
+| **Browser & Geolocation Emulation** | Playwright Chromium geolocation (`47.5738, -52.7351`, Maps external requests stubbed in fixture E2E) + Chrome DevTools Sensors (`America/St_Johns`) & real Wi-Fi geolocation for live checks |
 | **Live Providers** | OpenAI `/v1/responses` (`gpt-6-luna`, `reasoning.effort: low`, `store: false`, `nav-orchestrator-v3`); Google Places API (New) `places:searchText`; Routes API v2; Geocoding API v4 |
-| **Network Condition** | Active VPN routing backend traffic through an out-of-province Canadian exit IP; Node launched with `--tls-max-v1.2` via `npm run dev:live` |
+| **Network Condition (Live Runs)** | Active out-of-province VPN routing backend traffic through an out-of-province Canadian exit IP; Node launched with `--tls-max-v1.2` via `npm run dev:live` / `npm run eval:live` |
 
 > *Environment note:* Behind a virtual/TLS-inspecting VPN adapter on Windows, Node's TLS 1.3 ClientHello can stall outbound HTTPS handshakes; `cd server && npm run dev:live` automatically applies `NODE_OPTIONS=--tls-max-v1.2` for the live server process without modifying application TLS code.
 
@@ -80,6 +84,48 @@ Every test runs against a fresh Express app instance and live PostgreSQL 16 data
 
 ---
 
+## Headless Playwright Browser E2E Suite (`e2e/tests/smoke.spec.ts`)
+
+Launched via `cd e2e && npm test` (`e2e/playwright.config.ts`), starting isolated fixture-mode Express (`127.0.0.1:4100`) and Vite (`127.0.0.1:5174`) servers with mocked MUN geolocation (`47.5738, -52.7351`), external Google Maps requests stubbed, and `retries: 0`. Verified locally and in GitHub Actions CI (**4 / 4 PASS**).
+
+| Case | Scenario | Verified Assertions | Pass/Fail |
+|---|---|---|---|
+| **E2E-01** | Preview-to-Active Accessibility & Distance Parity | Demo-login as `alice`, set Browser GPS (MUN), plan `"Avalon Mall with gas & coffee"`, assert reconciled leg/total km sum parity and `Access: Accessible` badge on preview, confirm trip, and verify identical distance and destination `Access: Accessible` badge on Active Trip. | **PASS** |
+| **E2E-02** | Multi-User UI State Isolation (`Alice -> Bob`) | Dirty AI prompt + open `History & Saved` and `Prefs & Privacy` (`Active Trip: Yes`) as `alice`; sign out and sign in as `bob`; verify blank prompt, zero preview, `No active trip.`, and zero Alice records across `History & Saved` and `Prefs & Privacy` (`Active Trip: No`). | **PASS** |
+| **E2E-03** | `AI_TIMEOUT` Bounded Fallback & Instant Click State | Discover mall candidates then submit `__SIMULATE_TIMEOUT__`; assert single non-duplicated `AI Planner Fallback (AI_TIMEOUT)` banner, automatic switch to `Manual Multi-Stop`, bounded scrollable `.fallback-candidates-list` (`overflow-y: auto`, `max-height <= 300px`), and clicking `Dest` renders disabled `Dest ✓` (`aria-pressed="true"`), clears stale prompt input, and populates destination card. | **PASS** |
+| **E2E-04** | Opt-In History & Privacy Purge Flow | Plan & confirm trip with `historyOptIn` checked, complete trip, verify `COMPLETED` card in `History & Saved`, execute `Delete All My Data` -> `Yes, Permanently Delete All` in `Prefs & Privacy`, and verify `History Trips: 0` and empty history state. | **PASS** |
+
+---
+
+## Opt-In Eval Harness (`EVAL-01`–`EVAL-05`) & Grader Unit Tests (`server/tests/evalGrader.test.ts`)
+
+* **Eval Grader Unit Tests (`server/tests/evalGrader.test.ts` — 10 / 10 PASS inside `cd server && npm test`):** Deterministically tests Haversine distance & 40 km MUN radius bounds, out-of-province address detection (`QC`/`ON` vs. `NL`), per-turn latency breaches (`>10000 ms` & empty turns), coordinate/address geo-containment leaks, dropped confirmed selections & duplicate refs/placeIds, silent `accessible -> unknown` downgrades (same-ref and re-geocoded), explicit brand override vs. saved-preference substitution/misleading rationale, and scorecard formatting (pass and failure output).
+* **Eval Runner (`server/scripts/eval-live.ts` via `server/scripts/run-eval-live.mjs`):**
+  * **Fixture Dry-Run (CI-verified):** `cd server && npm run eval:live -- --fixture` runs all 5 cases against the local Express app + PostgreSQL 16 in `fixture` mode with zero paid API calls (**5 / 5 PASS**).
+  * **Live Opt-In Mode:** `cd server && npm run eval:live` validates `OPENAI_API_KEY` and `GOOGLE_MAPS_SERVER_KEY`, applies `--tls-max-v1.2` on Windows, and grades live OpenAI + Google Maps runs without mutating `.env`.
+
+| Case | Scenario | Graded Checks (`gradeEvalCase`) | Fixture Dry-Run (`--fixture`) |
+|---|---|---|---|
+| **EVAL-01** | Standard 2-stop plan (`"Avalon Mall with coffee"`) | `ready`, `nav-orchestrator-v3`, `<=10s/turn`, `<=40 km` MUN radius, `>=1` stop, Avalon Mall present, accessibility preserved | **PASS** |
+| **EVAL-02** | 3-category / 3-stop multi-turn stress | Multi-turn clarification resolution to `ready`, `>=2` stops, zero dropped confirmed selections, zero duplicate refs, accessibility preserved | **PASS** |
+| **EVAL-03** | Geo-containment (`"take me to the mall"`) | `clarifying`, `>=2` local candidates, zero coordinates `>40 km` from MUN and zero out-of-province addresses | **PASS** |
+| **EVAL-04** | Manual Origin POI lookup (`/api/places/resolve`) | `resolved`, `>=1` local candidate matching target POI within 40 km MUN radius | **PASS** |
+| **EVAL-05** | Explicit brand override (`Starbucks` over saved `Tim Hortons`) | `ready`, honors `Starbucks`, excludes `Tim Hortons`, rationale matches explicit/selected (never `"saved preference"`) | **PASS** |
+
+---
+
+## Docker Compose Postgres 16 & GitHub Actions CI Verification
+
+* **Workflow:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — **CI #1 (`e1f4272`) PASS in `1m 1s`** on `ubuntu-latest` (Node 24 LTS).
+* **Verified Pipeline Gates:**
+  1. `docker compose config -q` & `docker compose up -d --wait` (`postgres:16-alpine` on `127.0.0.1:5433` with [`docker/postgres/init.sql`](docker/postgres/init.sql); verified `0` `FATAL:` log entries).
+  2. Schema migration via `hariat_owner` (`server/migrations/001_init.sql`) followed by a negative least-privilege probe confirming `hariat_app` is **denied** `CREATE TABLE`.
+  3. Clean dependency installs (`npm ci` in `server/`, `client/`, `e2e/`), demo user seeding (`npm run seed`), **41 / 41** Vitest tests, **5 / 5** `eval:live -- --fixture` checks, and `server` + `client` TypeScript/Vite production builds.
+  4. Headless Playwright Chromium installation and **4 / 4** E2E smoke tests (`--retries=0`).
+  5. `node scripts/check-docs.mjs` (broken links/anchors, GFM table consistency, local machine path leaks, secret key patterns) and explicit verification that `.env`, `server/.env`, and `client/.env` are absent from `git ls-files`.
+
+---
+
 ## Live E2E Smoke Checks
 
 ### 1. Verified `nav-orchestrator-v3` Live Multi-Stop Run Under Active Out-of-Province VPN (Dec 24, 2026)
@@ -106,15 +152,25 @@ Launched via `cd server && npm run dev:live` (`MAPS_MODE=live`, `LLM_MODE=live`,
 
 ## Scope & Skipped Checks
 
-* **Automated:** All 31 backend API, PostgreSQL persistence, isolation, idempotency, schema compliance, parallel tool execution, viewport grounding, guardrail, prompt-injection, and fallback tests (`TC-01`–`TC-31`) pass automatically in `~2.03s`.
-* **Manual / Not Automated:** Headless browser E2E automation (Playwright/Cypress) is not configured; browser GPS permission prompts, Google Maps JS polyline rendering, multi-user UI switching, and live `nav-orchestrator-v3` click flows were verified manually during live runs.
+* **Automated & CI-Verified (`v1.2.0`):**
+  * **41 / 41** Vitest backend tests (`31` DB/API regression `TC-01`–`TC-31` + `10` eval grader unit tests in `server/tests/evalGrader.test.ts`).
+  * **4 / 4** headless Playwright Chromium E2E smoke tests (`E2E-01`–`E2E-04` in `e2e/tests/smoke.spec.ts`).
+  * **5 / 5** `eval:live -- --fixture` dry-run checks (`EVAL-01`–`EVAL-05`).
+  * Docker Compose Postgres 16 bootstrap + negative `hariat_app` `CREATE TABLE` least-privilege check, production `server`/`client` builds, `node scripts/check-docs.mjs`, and untracked `.env` checks in GitHub Actions CI (`1m 1s`).
+* **Opt-In / Manual Checks:** Paid `cd server && npm run eval:live` and `npm run dev:live` runs against live OpenAI + Google Maps APIs remain opt-in (never executed in CI without explicit keys/budget); live Google Maps JS map tile visual rendering (stubbed during fixture Playwright runs) and native OS browser geolocation prompts were verified manually during live sessions.
 
 ---
 
 ## Testing Strategy & v2 Roadmap
 
-* **v1 Unit & Contract Layer:** Deterministic pure-logic and schema guards covering reconciled leg-distance rounding (`TC-21`), recursive OpenAI `strict: true` JSON Schema validation across all 5 tools (`TC-24`), parallel read-only tool concurrency/ordering barriers (`TC-26`), and ±35 km viewport clamping math (`TC-27`).
-* **v1 Backend Integration Layer (Real PostgreSQL 16):** End-to-end API, middleware, auth/CSRF, row-level isolation, idempotency, prompt-injection fencing, and fallback coverage across `TC-01`–`TC-31` (`31 / 31 PASS` in `~2.03s` via `cd server && npm test`).
-* **v1 Live Exploration -> Regression Guards:** Live telemetry-driven exploratory runs (`nav-orchestrator-v3` under an active out-of-province VPN) surfaced real provider/network edge cases—strict schema rejections, VPN IP skew, multi-turn stop drops, and accessibility downgrades—that were codified into deterministic regression guards (`TC-24`, `TC-27`, `TC-30`, `TC-31`).
-* **v2 Browser & UI Verification:** Add Playwright E2E flows (GPS permission prompts, clarification chip clicks, Google Maps JS polyline rendering, multi-user switching) alongside React Testing Library component assertions.
-* **v2 Live LLM Evals & CI Gates:** Add an automated opt-in live LLM eval harness (`npm run eval:live`) to track latency, token cost, and prompt-injection resilience across prompt versions, plus GitHub Actions CI running tests, server/client builds, secret checks, and Markdown doc-link validation.
+### Implemented & Verified (`v1.2.0`)
+* **Unit & Contract Layer (`server/tests/`):** Deterministic pure-logic and schema guards covering reconciled leg-distance rounding (`TC-21`), recursive OpenAI `strict: true` JSON Schema validation across all 5 tools (`TC-24`), parallel read-only tool concurrency/ordering barriers (`TC-26`), ±35 km viewport clamping math (`TC-27`), and **10 / 10** eval grader unit tests (`server/tests/evalGrader.test.ts`).
+* **Backend Integration Layer (Real PostgreSQL 16):** End-to-end API, middleware, auth/CSRF, row-level isolation, idempotency, prompt-injection fencing, and fallback coverage across `TC-01`–`TC-31` (`41 / 41 PASS` total via `cd server && npm test`).
+* **Headless Browser E2E Layer (`e2e/tests/smoke.spec.ts`):** Playwright Chromium smoke suite (`E2E-01`–`E2E-04`, **4 / 4 PASS**) verifying preview-to-active parity, cross-account React state isolation, bounded `AI_TIMEOUT` manual fallback UX, and opt-in history + privacy purge.
+* **Opt-In Eval Harness (`server/scripts/eval-live.ts`):** Structured 5-case scorecard (`EVAL-01`–`EVAL-05`) grading latency, geo-containment, dropped/duplicate stops, accessibility preservation, and explicit brand overrides—CI-verified in `--fixture` dry-run (**5 / 5 PASS**) and runnable opt-in against live providers (`npm run eval:live`).
+* **Docker Postgres 16 Least-Privilege & CI Gates (`.github/workflows/ci.yml`):** Reproducible `docker-compose.yml` + `docker/postgres/init.sql` bootstrap with automated `hariat_app` DDL denial probe, production builds, `scripts/check-docs.mjs` hygiene checks, and green CI #1 (`e1f4272`, **1m 1s** on `ubuntu-latest`).
+* **Live Exploration -> Regression Guards:** Live telemetry-driven runs (`nav-orchestrator-v3` under an active out-of-province VPN) surfaced real provider/network edge cases—strict schema rejections, VPN IP skew, multi-turn stop drops, and accessibility downgrades—codified into deterministic regression guards (`TC-24`, `TC-27`, `TC-30`, `TC-31`).
+
+### Remaining v2 Roadmap
+* **Scheduled Live LLM Evals with Budget Caps:** Nightly/release-gated `eval:live` runs with hard spend caps and cross-prompt-version comparison reports (including live-LLM prompt-injection red-team cases).
+* **Frontend Component Tests & UX Upgrades:** React Testing Library component unit tests, Places Autocomplete UX on manual search inputs, SSE streaming for incremental planning feedback, and TanStack Query for client server-state caching.
