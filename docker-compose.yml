@@ -1,14 +1,33 @@
+# Local development and testing PostgreSQL 16 setup for Nav AI Planner.
+# NON-PRODUCTION credentials only — never use these defaults in production.
+#
+# Default host port is 5433 (override via HARIAT_PG_PORT) so it never collides
+# with an existing local PostgreSQL instance on 5432.
+#
+# Local Docker connection strings (matching docker/postgres/init.sql):
+#   MIGRATION_DATABASE_URL=postgres://hariat_owner:hariat_owner_dev_only@127.0.0.1:5433/hariat_nav
+#   DATABASE_URL=postgres://hariat_app:hariat_app_dev_only@127.0.0.1:5433/hariat_nav
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
+      # Strictly local development/test defaults (non-production).
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hariat_postgres_dev_only}
       POSTGRES_DB: ${POSTGRES_DB:-hariat_nav}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${HARIAT_PG_PORT:-5433}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - hariat_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "${POSTGRES_USER:-postgres}", "-d", "${POSTGRES_DB:-hariat_nav}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
 volumes:
-  pgdata:
+  hariat_pgdata:
