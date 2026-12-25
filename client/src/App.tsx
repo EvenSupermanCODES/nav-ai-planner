@@ -1569,9 +1569,11 @@ export function App() {
                                 <div className="muted tiny" style={{ marginBottom: '0.25rem' }}>
                                   Discovered verified places:
                                 </div>
-                                <ul className="candidate-list">
+                                <ul className="candidate-list fallback-candidates-list">
                                   {aiFallback.candidateRefs.map((c) => {
                                     const acc = accessibilityMeta(c.accessibilityStatus);
+                                    const isSelectedDest = destination?.refId === c.refId;
+                                    const isAddedStop = stops.some((s) => s.refId === c.refId);
                                     return (
                                       <li key={c.refId} className="candidate-item">
                                         <div className="candidate-info">
@@ -1586,17 +1588,21 @@ export function App() {
                                         <div className="button-row">
                                           <button
                                             type="button"
-                                            className="btn btn-primary btn-xs"
+                                            className={`btn btn-xs ${isSelectedDest ? 'btn-checked' : 'btn-primary'}`}
+                                            disabled={isSelectedDest}
+                                            aria-pressed={isSelectedDest}
                                             onClick={() => handleSelectDestination(c)}
                                           >
-                                            Dest
+                                            {isSelectedDest ? 'Dest ✓' : 'Dest'}
                                           </button>
                                           <button
                                             type="button"
-                                            className="btn btn-secondary btn-xs"
+                                            className={`btn btn-xs ${isAddedStop ? 'btn-checked' : 'btn-secondary'}`}
+                                            disabled={isAddedStop}
+                                            aria-pressed={isAddedStop}
                                             onClick={() => handleAddStop(c)}
                                           >
-                                            + Stop
+                                            {isAddedStop ? 'Added ✓' : '+ Stop'}
                                           </button>
                                         </div>
                                       </li>

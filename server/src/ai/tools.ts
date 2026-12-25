@@ -20,6 +20,8 @@ const geocodePlaceArgsSchema = z
   })
   .strict();
 
+const MAX_AI_SEARCH_RESULTS = 4;
+
 const searchPlacesArgsSchema = z
   .object({
     query: z.string().trim().min(2).max(140),
@@ -30,7 +32,7 @@ const searchPlacesArgsSchema = z
       .max(5)
       .nullable()
       .optional()
-      .transform((v) => v ?? 3),
+      .transform((v) => Math.min(MAX_AI_SEARCH_RESULTS, v ?? 3)),
   })
   .strict();
 
@@ -105,7 +107,7 @@ export const ORCHESTRATOR_TOOLS: LlmToolDefinition[] = [
         maxResults: {
           type: ['integer', 'null'],
           description:
-            'Optional maximum number of candidates to return (1-5), or null for default (3).',
+            'Optional maximum number of candidates to return (1-4), or null for default (3).',
         },
       },
       required: ['query', 'maxResults'],
@@ -458,13 +460,14 @@ export async function executeToolCall(
           };
         }
 
+        const cappedMaxResults = Math.min(MAX_AI_SEARCH_RESULTS, parsed.data.maxResults);
         const { result: rawCandidates, retries } = await withSingleTransientRetry(
-          () => ctx.maps.searchPlaces(parsed.data.query, { maxResults: parsed.data.maxResults }),
+          () => ctx.maps.searchPlaces(parsed.data.query, { maxResults: cappedMaxResults }),
           ctx.deadlineMs
         );
         if (retries > 0) ctx.hadRetryRecovery = true;
 
-        const saved = await saveVerifiedPlaces(ctx.userId, rawCandidates);
+        const saved = await saveVerifiedPlaces(ctx.userId, rawCandidates.slice(0, cappedMaxResults));
         const candidateCoords = saved.map((c) => ({ refId: c.refId, lat: c.lat, lng: c.lng }));
         const opaqueCandidates = saved.map((c) => {
           const summary: CandidatePlaceSummary = {

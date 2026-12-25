@@ -446,6 +446,15 @@ body,
   background: #f1f5f9;
 }
 
+.btn-checked,
+.btn-checked:disabled {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #86efac;
+  opacity: 1;
+  cursor: default;
+}
+
 .button-row {
   display: flex;
   align-items: center;
@@ -636,6 +645,12 @@ body,
   margin-top: 0.45rem;
   padding-top: 0.4rem;
   border-top: 1px dashed #fcd34d;
+}
+
+.fallback-candidates-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 0.2rem;
 }
 
 .field-error {

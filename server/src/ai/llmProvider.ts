@@ -142,6 +142,7 @@ export class LiveOpenAiProvider implements LlmProvider {
         {
           model: config.OPENAI_MODEL,
           store: false,
+          reasoning: { effort: 'low' },
           max_output_tokens: config.MAX_OUTPUT_TOKENS,
           instructions: params.instructions,
           input: replayInput,
